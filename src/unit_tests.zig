@@ -1,0 +1,11 @@
+const std = @import("std");
+
+comptime {
+    _ = @import("core/pool.zig");
+    _ = @import("core/config.zig");
+    _ = @import("net/http.zig");
+    _ = @import("storage/lease.zig");
+    _ = @import("storage/s3.zig");
+    _ = @import("lifecycle/alarm.zig");
+    _ = @import("lifecycle/egg_table.zig");
+}

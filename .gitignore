@@ -1,0 +1,16 @@
+# Zig build & package artifacts
+zig-cache/
+.zig-cache/
+zig-out/
+zig-pkg/
+*.dSYM/
+
+# Runtime state & SQLite files
+.eggs-data/
+*.db
+*.db-wal
+*.db-shm
+
+# OS & local env
+.DS_Store
+.env

@@ -1,0 +1,1208 @@
+//! Single-threaded libxev event loop, zero-allocation streaming HTTP/1.1 proxy,
+//! WebSocket bidirectional tunneling, durable alarms, and 100ms lifecycle sweep.
+
+const std = @import("std");
+const xev = @import("xev");
+const assert = std.debug.assert;
+const config = @import("../core/config.zig");
+const pool_mod = @import("../core/pool.zig");
+const http = @import("http.zig");
+const egg_table = @import("../lifecycle/egg_table.zig");
+const alarm_mod = @import("../lifecycle/alarm.zig");
+const storage = @import("../storage/s3.zig");
+
+const NO_EGG: u16 = std.math.maxInt(u16);
+
+pub const ConnState = enum(u8) {
+    free = 0,
+    reading_client = 1,
+    waiting_hatch = 2,
+    connecting_upstream = 3,
+    writing_upstream = 4,
+    streaming_req_body = 5,
+    writing_req_body = 6,
+    reading_upstream = 7,
+    writing_client = 8,
+    tunneling = 9,
+    closing = 10,
+};
+
+comptime {
+    assert(@sizeOf(ConnState) == 1);
+    assert(config.MAX_CONNS < NO_EGG);
+}
+
+pub const Conn = struct {
+    idx: u16 = 0,
+    server: *Server = undefined,
+    client_tcp: xev.TCP = undefined,
+    upstream_tcp: xev.TCP = undefined,
+    client_open: bool = false,
+    upstream_open: bool = false,
+    egg_idx: u16 = NO_EGG,
+    egg_counted: bool = false,
+    parsed: http.ParsedRequest = undefined,
+    read_len: usize = 0,
+    req_body_remaining: usize = 0,
+    write_len: usize = 0,
+    write_off: usize = 0,
+    resp_len: usize = 0,
+    resp_off: usize = 0,
+    upstream_eof: bool = false,
+    sent_any_resp: bool = false,
+    is_direct_response: bool = false,
+    comp: xev.Completion = .{},
+    up_comp: xev.Completion = .{},
+    close_client_comp: xev.Completion = .{},
+    close_upstream_comp: xev.Completion = .{},
+    read_buf: [config.READ_BUF_SIZE]u8 = undefined,
+    write_buf: [config.WRITE_BUF_SIZE]u8 = undefined,
+};
+
+pub const Server = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cfg: config.Config,
+    stop_flag: *std.atomic.Value(bool),
+
+    loop: xev.Loop,
+    listen_tcp: xev.TCP,
+    accept_comp: xev.Completion = .{},
+    sweep_timer: xev.Timer,
+    sweep_comp: xev.Completion = .{},
+
+    eggs: egg_table.EggTable = undefined,
+    alarms: alarm_mod.AlarmTable = undefined,
+    pending_alarm: [config.MAX_EGGS]bool = @splat(false),
+    conn_pool: pool_mod.StaticSlotPool(config.MAX_CONNS) = .{},
+    conn_states: [config.MAX_CONNS]ConnState = @splat(.free),
+    conns: [config.MAX_CONNS]Conn = undefined,
+
+    requests_total: u64 = 0,
+
+    pub fn create(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        cfg: config.Config,
+        stop_flag: *std.atomic.Value(bool),
+    ) !*Server {
+        const self = try allocator.create(Server);
+        errdefer allocator.destroy(self);
+
+        self.allocator = allocator;
+        self.io = io;
+        self.cfg = cfg;
+        self.stop_flag = stop_flag;
+        self.requests_total = 0;
+
+        self.eggs.init();
+        self.alarms.init();
+        self.pending_alarm = @splat(false);
+        self.conn_pool.init();
+        self.conn_states = @splat(.free);
+        for (0..config.MAX_CONNS) |i| {
+            self.conns[i].idx = @intCast(i);
+            self.conns[i].server = self;
+            self.conns[i].client_open = false;
+            self.conns[i].upstream_open = false;
+            self.conns[i].egg_idx = NO_EGG;
+            self.conns[i].egg_counted = false;
+        }
+
+        if (xev.is_io_uring and !xev.available()) {
+            std.debug.print("eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll\n", .{});
+            return error.IoBackendUnavailable;
+        }
+
+        self.loop = try xev.Loop.init(.{});
+        errdefer self.loop.deinit();
+
+        const bind_addr = try std.Io.net.IpAddress.parse(cfg.host, cfg.port);
+        self.listen_tcp = try xev.TCP.init(bind_addr);
+        try self.listen_tcp.bind(bind_addr);
+        try self.listen_tcp.listen(128);
+
+        self.sweep_timer = try xev.Timer.init();
+        return self;
+    }
+
+    pub fn destroy(self: *Server) void {
+        self.eggs.terminateAll(self.io, self.cfg, self.allocator);
+        self.sweep_timer.deinit();
+        self.loop.deinit();
+        self.allocator.destroy(self);
+    }
+
+    pub fn run(self: *Server) !void {
+        self.listen_tcp.accept(&self.loop, &self.accept_comp, Server, self, onAccept);
+        self.sweep_timer.run(&self.loop, &self.sweep_comp, config.SWEEP_INTERVAL_MS, Server, self, onSweepTimer);
+        try self.loop.run(.until_done);
+    }
+
+    fn onAccept(
+        ud: ?*Server,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        r: xev.AcceptError!xev.TCP,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        const self = ud.?;
+        if (self.stop_flag.load(.acquire)) return .disarm;
+
+        const client_tcp = r catch return .rearm;
+
+        const idx = self.conn_pool.acquire() orelse {
+            _ = std.c.close(client_tcp.fd);
+            return .rearm;
+        };
+
+        assert(self.conn_states[idx] == .free);
+        const conn = &self.conns[idx];
+        conn.client_tcp = client_tcp;
+        conn.client_open = true;
+        conn.upstream_open = false;
+        conn.egg_idx = NO_EGG;
+        conn.egg_counted = false;
+        conn.read_len = 0;
+        conn.req_body_remaining = 0;
+        conn.write_len = 0;
+        conn.write_off = 0;
+        conn.resp_len = 0;
+        conn.resp_off = 0;
+        conn.upstream_eof = false;
+        conn.sent_any_resp = false;
+        conn.is_direct_response = false;
+        self.conn_states[idx] = .reading_client;
+
+        conn.client_tcp.read(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = &conn.read_buf },
+            Conn,
+            conn,
+            onClientRead,
+        );
+        return .rearm;
+    }
+
+    fn onClientRead(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        buf: xev.ReadBuffer,
+        r: xev.ReadError!usize,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        _ = buf;
+        const conn = ud.?;
+        const self = conn.server;
+        assert(self.conn_states[conn.idx] == .reading_client);
+
+        const n = r catch {
+            self.closeConn(conn);
+            return .disarm;
+        };
+        if (n == 0) {
+            self.closeConn(conn);
+            return .disarm;
+        }
+
+        conn.read_len += n;
+        switch (http.parseRequest(conn.read_buf[0..conn.read_len])) {
+            .incomplete => {
+                if (conn.read_len >= conn.read_buf.len) {
+                    self.sendErrorResponse(conn, 431, "Request Header Fields Too Large", "headers too large");
+                    return .disarm;
+                }
+                conn.client_tcp.read(
+                    &self.loop,
+                    &conn.comp,
+                    .{ .slice = conn.read_buf[conn.read_len..] },
+                    Conn,
+                    conn,
+                    onClientRead,
+                );
+                return .disarm;
+            },
+            .invalid => {
+                self.sendErrorResponse(conn, 400, "Bad Request", "invalid http request");
+                return .disarm;
+            },
+            .payload_too_large => {
+                self.sendErrorResponse(conn, 413, "Payload Too Large", "request body exceeds max limit");
+                return .disarm;
+            },
+            .ok => |parsed| {
+                conn.parsed = parsed;
+                conn.req_body_remaining = parsed.content_length - parsed.body_in_head;
+                self.requests_total += 1;
+                self.dispatchRequest(conn);
+                return .disarm;
+            },
+        }
+    }
+
+    fn dispatchRequest(self: *Server, conn: *Conn) void {
+        switch (conn.parsed.route) {
+            .health => self.sendJson(conn, 200, "OK", "{\"ok\":true}"),
+            .stats => {
+                var body_buf: [512]u8 = undefined;
+                const body = std.fmt.bufPrint(
+                    &body_buf,
+                    "{{\"active_eggs\":{d},\"max_eggs\":{d},\"active_conns\":{d},\"active_alarms\":{d},\"requests_total\":{d},\"spawns_total\":{d},\"hibernations_total\":{d},\"crashes_total\":{d},\"alarms_fired_total\":{d},\"s3_pulls_total\":{d},\"s3_pushes_total\":{d}}}",
+                    .{
+                        self.eggs.pool.activeCount(),
+                        config.MAX_EGGS,
+                        self.conn_pool.activeCount(),
+                        self.alarms.active_count,
+                        self.requests_total,
+                        self.eggs.spawns_total,
+                        self.eggs.hibernations_total,
+                        self.eggs.crashes_total,
+                        self.alarms.fired_total,
+                        self.eggs.s3_pulls_total,
+                        self.eggs.s3_pushes_total,
+                    },
+                ) catch {
+                    self.sendErrorResponse(conn, 500, "Internal Server Error", "format overflow");
+                    return;
+                };
+                self.sendJson(conn, 200, "OK", body);
+            },
+            .list => self.handleList(conn),
+            .hibernate => |h| self.handleHibernate(conn, h.app_name, h.id),
+            .alarm_set => |a| self.handleAlarmSet(conn, a.app_name, a.id, a.query),
+            .alarm_cancel => |a| self.handleAlarmCancel(conn, a.app_name, a.id),
+            .egg => |e| self.handleEggRoute(conn, e.app_name, e.id),
+            .not_found => self.sendErrorResponse(conn, 404, "Not Found", "route not found"),
+        }
+    }
+
+    fn handleList(self: *Server, conn: *Conn) void {
+        var body_buf: [8192]u8 = undefined;
+        var pos: usize = 0;
+        const prefix = "{\"eggs\":[";
+        @memcpy(body_buf[pos .. pos + prefix.len], prefix);
+        pos += prefix.len;
+
+        var first = true;
+        for (0..config.MAX_EGGS) |i| {
+            const st = self.eggs.states[i];
+            if (st == .free) continue;
+            if (!first) {
+                body_buf[pos] = ',';
+                pos += 1;
+            }
+            first = false;
+            const app_name = self.cfg.apps[self.eggs.app_idx[i]].name;
+            const entry = std.fmt.bufPrint(
+                body_buf[pos..],
+                "{{\"app\":\"{s}\",\"id\":\"{s}\",\"state\":\"{s}\",\"port\":{d},\"pid\":{d},\"epoch\":{d},\"in_flight\":{d}}}",
+                .{
+                    app_name,
+                    self.eggs.getId(@intCast(i)),
+                    @tagName(st),
+                    self.eggs.ports[i],
+                    self.eggs.pids[i],
+                    self.eggs.epochs[i],
+                    self.eggs.in_flight[i],
+                },
+            ) catch break;
+            pos += entry.len;
+        }
+
+        const suffix = "]}";
+        if (pos + suffix.len <= body_buf.len) {
+            @memcpy(body_buf[pos .. pos + suffix.len], suffix);
+            pos += suffix.len;
+        }
+        self.sendJson(conn, 200, "OK", body_buf[0..pos]);
+    }
+
+    fn handleHibernate(self: *Server, conn: *Conn, app_name: []const u8, id: []const u8) void {
+        const app_i = self.cfg.findApp(app_name) orelse {
+            self.sendErrorResponse(conn, 404, "Not Found", "unknown app");
+            return;
+        };
+        const idx = self.eggs.findByKey(app_i, id) orelse {
+            self.sendErrorResponse(conn, 404, "Not Found", "egg not found");
+            return;
+        };
+        switch (self.eggs.states[idx]) {
+            .free => self.sendErrorResponse(conn, 404, "Not Found", "egg not found"),
+            .hatching, .hibernating => self.sendErrorResponse(conn, 409, "Conflict", "egg is transitioning"),
+            .warm => {
+                if (self.eggs.in_flight[idx] > 0) {
+                    self.sendErrorResponse(conn, 409, "Conflict", "egg has in-flight requests");
+                    return;
+                }
+                const now_ms = egg_table.nowMs();
+                self.eggs.beginHibernate(idx, now_ms);
+                if (!sendInternalPost(self.io, self.eggs.ports[idx], "/__eggs/hibernate")) {
+                    self.eggs.killSlot(idx, .TERM);
+                }
+                var body_buf: [256]u8 = undefined;
+                const body = std.fmt.bufPrint(
+                    &body_buf,
+                    "{{\"ok\":true,\"app\":\"{s}\",\"id\":\"{s}\",\"state\":\"hibernating\"}}",
+                    .{ app_name, id },
+                ) catch "{\"ok\":true}";
+                self.sendJson(conn, 200, "OK", body);
+            },
+        }
+    }
+
+    fn handleAlarmSet(
+        self: *Server,
+        conn: *Conn,
+        app_name: []const u8,
+        id: []const u8,
+        query: []const u8,
+    ) void {
+        const app_i = self.cfg.findApp(app_name) orelse {
+            self.sendErrorResponse(conn, 404, "Not Found", "unknown app");
+            return;
+        };
+        const in_ms = parseInMs(query) orelse 0;
+        const fire_at = alarm_mod.nowWallMs() + in_ms;
+
+        self.alarms.set(app_i, id, fire_at) catch {
+            self.sendErrorResponse(conn, 503, "Service Unavailable", "alarm table full");
+            return;
+        };
+
+        if (self.eggs.findByKey(app_i, id)) |egg_idx| {
+            const egg_dir = self.eggs.getEggDir(egg_idx);
+            if (egg_dir.len > 0) alarm_mod.writeAlarmFile(self.io, egg_dir, fire_at) catch {};
+        }
+
+        var body_buf: [256]u8 = undefined;
+        const body = std.fmt.bufPrint(
+            &body_buf,
+            "{{\"ok\":true,\"app\":\"{s}\",\"id\":\"{s}\",\"fire_at_ms\":{d}}}",
+            .{ app_name, id, fire_at },
+        ) catch "{\"ok\":true}";
+        self.sendJson(conn, 200, "OK", body);
+    }
+
+    fn handleAlarmCancel(self: *Server, conn: *Conn, app_name: []const u8, id: []const u8) void {
+        const app_i = self.cfg.findApp(app_name) orelse {
+            self.sendErrorResponse(conn, 404, "Not Found", "unknown app");
+            return;
+        };
+        const canceled = self.alarms.cancel(app_i, id);
+        if (self.eggs.findByKey(app_i, id)) |egg_idx| {
+            alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
+        }
+        var body_buf: [128]u8 = undefined;
+        const body = std.fmt.bufPrint(&body_buf, "{{\"ok\":true,\"canceled\":{}}}", .{canceled}) catch "{\"ok\":true}";
+        self.sendJson(conn, 200, "OK", body);
+    }
+
+    fn handleEggRoute(self: *Server, conn: *Conn, app_name: []const u8, id: []const u8) void {
+        const app_i = self.cfg.findApp(app_name) orelse {
+            self.sendErrorResponse(conn, 404, "Not Found", "unknown app");
+            return;
+        };
+
+        const now_ms = egg_table.nowMs();
+        if (self.eggs.findByKey(app_i, id)) |idx| {
+            switch (self.eggs.states[idx]) {
+                .free => unreachable,
+                .hibernating => {
+                    self.sendErrorResponse(conn, 503, "Service Unavailable", "egg is hibernating, retry shortly");
+                },
+                .hatching => {
+                    conn.egg_idx = idx;
+                    self.conn_states[conn.idx] = .waiting_hatch;
+                },
+                .warm => {
+                    conn.egg_idx = idx;
+                    self.startEggForward(conn);
+                },
+            }
+            return;
+        }
+
+        const idx = self.eggs.allocateSlot(app_i, id, self.cfg.base_egg_port, now_ms) orelse {
+            self.sendErrorResponse(conn, 503, "Service Unavailable", "max eggs capacity reached");
+            return;
+        };
+
+        self.eggs.spawnProcess(idx, self.io, self.cfg, self.allocator) catch |err| {
+            std.debug.print("eggs: spawn failed for '{s}/{s}': {s}\n", .{ app_name, id, @errorName(err) });
+            self.eggs.clearSlot(idx);
+            if (err == storage.StorageError.LeaseConflict) {
+                self.sendErrorResponse(conn, 409, "Conflict", "remote lease conflict");
+            } else {
+                self.sendErrorResponse(conn, 500, "Internal Server Error", "failed to hatch egg");
+            }
+            return;
+        };
+
+        conn.egg_idx = idx;
+        self.conn_states[conn.idx] = .waiting_hatch;
+    }
+
+    fn startEggForward(self: *Server, conn: *Conn) void {
+        const egg_idx = conn.egg_idx;
+        assert(egg_idx < config.MAX_EGGS);
+        assert(self.eggs.states[egg_idx] == .warm);
+
+        const req_len = http.buildForwardRequest(
+            &conn.write_buf,
+            conn.parsed,
+            conn.read_buf[0..conn.read_len],
+        ) catch {
+            self.sendErrorResponse(conn, 413, "Payload Too Large", "request head exceeds forward buffer");
+            return;
+        };
+
+        const port = self.eggs.ports[egg_idx];
+        const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch {
+            self.sendErrorResponse(conn, 500, "Internal Server Error", "invalid loopback address");
+            return;
+        };
+        const upstream = xev.TCP.init(addr) catch {
+            self.sendErrorResponse(conn, 502, "Bad Gateway", "upstream socket init failed");
+            return;
+        };
+
+        self.eggs.in_flight[egg_idx] += 1;
+        self.eggs.last_active_ms[egg_idx] = egg_table.nowMs();
+        conn.egg_counted = true;
+        conn.upstream_tcp = upstream;
+        conn.upstream_open = true;
+        conn.write_len = req_len;
+        conn.write_off = 0;
+        conn.resp_len = 0;
+        conn.resp_off = 0;
+        conn.upstream_eof = false;
+        conn.sent_any_resp = false;
+        conn.is_direct_response = false;
+        self.conn_states[conn.idx] = .connecting_upstream;
+
+        conn.upstream_tcp.connect(&self.loop, &conn.comp, addr, Conn, conn, onUpstreamConnect);
+    }
+
+    fn onUpstreamConnect(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        r: xev.ConnectError!void,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        const conn = ud.?;
+        const self = conn.server;
+        assert(self.conn_states[conn.idx] == .connecting_upstream);
+
+        r catch {
+            self.sendErrorResponse(conn, 502, "Bad Gateway", "upstream connect failed");
+            return .disarm;
+        };
+
+        self.conn_states[conn.idx] = .writing_upstream;
+        conn.upstream_tcp.write(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = conn.write_buf[0..conn.write_len] },
+            Conn,
+            conn,
+            onUpstreamWrite,
+        );
+        return .disarm;
+    }
+
+    fn onUpstreamWrite(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        buf: xev.WriteBuffer,
+        r: xev.WriteError!usize,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        _ = buf;
+        const conn = ud.?;
+        const self = conn.server;
+        assert(self.conn_states[conn.idx] == .writing_upstream);
+
+        const n = r catch {
+            self.sendErrorResponse(conn, 502, "Bad Gateway", "upstream write failed");
+            return .disarm;
+        };
+        conn.write_off += n;
+        if (conn.write_off < conn.write_len) {
+            conn.upstream_tcp.write(
+                &self.loop,
+                &conn.comp,
+                .{ .slice = conn.write_buf[conn.write_off..conn.write_len] },
+                Conn,
+                conn,
+                onUpstreamWrite,
+            );
+            return .disarm;
+        }
+
+        if (conn.parsed.is_websocket) {
+            self.enterTunnel(conn);
+            return .disarm;
+        }
+
+        if (conn.req_body_remaining > 0) {
+            self.armStreamReqRead(conn);
+            return .disarm;
+        }
+
+        self.armUpstreamRead(conn);
+        return .disarm;
+    }
+
+    fn armStreamReqRead(self: *Server, conn: *Conn) void {
+        assert(conn.req_body_remaining > 0);
+        self.conn_states[conn.idx] = .streaming_req_body;
+        const to_read = @min(conn.req_body_remaining, conn.read_buf.len);
+        conn.client_tcp.read(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = conn.read_buf[0..to_read] },
+            Conn,
+            conn,
+            onStreamReqRead,
+        );
+    }
+
+    fn onStreamReqRead(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        buf: xev.ReadBuffer,
+        r: xev.ReadError!usize,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        _ = buf;
+        const conn = ud.?;
+        const self = conn.server;
+        assert(self.conn_states[conn.idx] == .streaming_req_body);
+
+        const n = r catch {
+            self.closeConn(conn);
+            return .disarm;
+        };
+        if (n == 0) {
+            self.sendErrorResponse(conn, 400, "Bad Request", "unexpected EOF in request body");
+            return .disarm;
+        }
+
+        conn.req_body_remaining -= n;
+        conn.write_off = 0;
+        conn.write_len = n;
+        self.conn_states[conn.idx] = .writing_req_body;
+        conn.upstream_tcp.write(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = conn.read_buf[0..n] },
+            Conn,
+            conn,
+            onStreamReqWrite,
+        );
+        return .disarm;
+    }
+
+    fn onStreamReqWrite(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        buf: xev.WriteBuffer,
+        r: xev.WriteError!usize,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        _ = buf;
+        const conn = ud.?;
+        const self = conn.server;
+        assert(self.conn_states[conn.idx] == .writing_req_body);
+
+        const n = r catch {
+            self.sendErrorResponse(conn, 502, "Bad Gateway", "upstream body write failed");
+            return .disarm;
+        };
+        conn.write_off += n;
+        if (conn.write_off < conn.write_len) {
+            conn.upstream_tcp.write(
+                &self.loop,
+                &conn.comp,
+                .{ .slice = conn.read_buf[conn.write_off..conn.write_len] },
+                Conn,
+                conn,
+                onStreamReqWrite,
+            );
+            return .disarm;
+        }
+
+        if (conn.req_body_remaining > 0) {
+            self.armStreamReqRead(conn);
+            return .disarm;
+        }
+
+        self.armUpstreamRead(conn);
+        return .disarm;
+    }
+
+    fn armUpstreamRead(self: *Server, conn: *Conn) void {
+        self.conn_states[conn.idx] = .reading_upstream;
+        conn.resp_len = 0;
+        conn.upstream_tcp.read(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = &conn.write_buf },
+            Conn,
+            conn,
+            onUpstreamRead,
+        );
+    }
+
+    fn onUpstreamRead(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        buf: xev.ReadBuffer,
+        r: xev.ReadError!usize,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        _ = buf;
+        const conn = ud.?;
+        const self = conn.server;
+        assert(self.conn_states[conn.idx] == .reading_upstream);
+
+        const n = r catch |err| switch (err) {
+            error.EOF => 0,
+            else => {
+                if (!conn.sent_any_resp) {
+                    self.sendErrorResponse(conn, 502, "Bad Gateway", "upstream read failed");
+                    return .disarm;
+                }
+                self.closeConn(conn);
+                return .disarm;
+            },
+        };
+
+        if (n == 0) {
+            conn.upstream_eof = true;
+            if (!conn.sent_any_resp) {
+                self.sendErrorResponse(conn, 502, "Bad Gateway", "empty response from egg");
+            } else {
+                self.closeConn(conn);
+            }
+            return .disarm;
+        }
+
+        conn.resp_len = n;
+        conn.resp_off = 0;
+        self.conn_states[conn.idx] = .writing_client;
+        conn.client_tcp.write(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = conn.write_buf[0..conn.resp_len] },
+            Conn,
+            conn,
+            onClientWrite,
+        );
+        return .disarm;
+    }
+
+    fn onClientWrite(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        buf: xev.WriteBuffer,
+        r: xev.WriteError!usize,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        _ = buf;
+        const conn = ud.?;
+        const self = conn.server;
+        assert(self.conn_states[conn.idx] == .writing_client);
+
+        const n = r catch {
+            self.closeConn(conn);
+            return .disarm;
+        };
+        conn.resp_off += n;
+        if (conn.resp_off < conn.resp_len) {
+            conn.client_tcp.write(
+                &self.loop,
+                &conn.comp,
+                .{ .slice = conn.write_buf[conn.resp_off..conn.resp_len] },
+                Conn,
+                conn,
+                onClientWrite,
+            );
+            return .disarm;
+        }
+
+        conn.sent_any_resp = true;
+        if (conn.is_direct_response or conn.upstream_eof) {
+            self.closeConn(conn);
+            return .disarm;
+        }
+
+        self.armUpstreamRead(conn);
+        return .disarm;
+    }
+
+    // ── WebSocket bidirectional passthrough ───────────────────────────
+
+    fn enterTunnel(self: *Server, conn: *Conn) void {
+        self.conn_states[conn.idx] = .tunneling;
+        conn.client_tcp.read(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = &conn.read_buf },
+            Conn,
+            conn,
+            onTunnelClientRead,
+        );
+        conn.upstream_tcp.read(
+            &self.loop,
+            &conn.up_comp,
+            .{ .slice = &conn.write_buf },
+            Conn,
+            conn,
+            onTunnelUpstreamRead,
+        );
+    }
+
+    fn onTunnelClientRead(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        buf: xev.ReadBuffer,
+        r: xev.ReadError!usize,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        _ = buf;
+        const conn = ud.?;
+        const self = conn.server;
+        if (self.conn_states[conn.idx] != .tunneling) return .disarm;
+
+        const n = r catch {
+            self.closeConn(conn);
+            return .disarm;
+        };
+        if (n == 0) {
+            self.closeConn(conn);
+            return .disarm;
+        }
+
+        if (conn.egg_idx < config.MAX_EGGS) {
+            self.eggs.last_active_ms[conn.egg_idx] = egg_table.nowMs();
+        }
+        conn.write_off = 0;
+        conn.write_len = n;
+        conn.upstream_tcp.write(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = conn.read_buf[0..n] },
+            Conn,
+            conn,
+            onTunnelUpstreamWrite,
+        );
+        return .disarm;
+    }
+
+    fn onTunnelUpstreamWrite(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        buf: xev.WriteBuffer,
+        r: xev.WriteError!usize,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        _ = buf;
+        const conn = ud.?;
+        const self = conn.server;
+        if (self.conn_states[conn.idx] != .tunneling) return .disarm;
+
+        const n = r catch {
+            self.closeConn(conn);
+            return .disarm;
+        };
+        conn.write_off += n;
+        if (conn.write_off < conn.write_len) {
+            conn.upstream_tcp.write(
+                &self.loop,
+                &conn.comp,
+                .{ .slice = conn.read_buf[conn.write_off..conn.write_len] },
+                Conn,
+                conn,
+                onTunnelUpstreamWrite,
+            );
+            return .disarm;
+        }
+
+        conn.client_tcp.read(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = &conn.read_buf },
+            Conn,
+            conn,
+            onTunnelClientRead,
+        );
+        return .disarm;
+    }
+
+    fn onTunnelUpstreamRead(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        buf: xev.ReadBuffer,
+        r: xev.ReadError!usize,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        _ = buf;
+        const conn = ud.?;
+        const self = conn.server;
+        if (self.conn_states[conn.idx] != .tunneling) return .disarm;
+
+        const n = r catch {
+            self.closeConn(conn);
+            return .disarm;
+        };
+        if (n == 0) {
+            self.closeConn(conn);
+            return .disarm;
+        }
+
+        if (conn.egg_idx < config.MAX_EGGS) {
+            self.eggs.last_active_ms[conn.egg_idx] = egg_table.nowMs();
+        }
+        conn.resp_off = 0;
+        conn.resp_len = n;
+        conn.client_tcp.write(
+            &self.loop,
+            &conn.up_comp,
+            .{ .slice = conn.write_buf[0..n] },
+            Conn,
+            conn,
+            onTunnelClientWrite,
+        );
+        return .disarm;
+    }
+
+    fn onTunnelClientWrite(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        buf: xev.WriteBuffer,
+        r: xev.WriteError!usize,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        _ = buf;
+        const conn = ud.?;
+        const self = conn.server;
+        if (self.conn_states[conn.idx] != .tunneling) return .disarm;
+
+        const n = r catch {
+            self.closeConn(conn);
+            return .disarm;
+        };
+        conn.resp_off += n;
+        if (conn.resp_off < conn.resp_len) {
+            conn.client_tcp.write(
+                &self.loop,
+                &conn.up_comp,
+                .{ .slice = conn.write_buf[conn.resp_off..conn.resp_len] },
+                Conn,
+                conn,
+                onTunnelClientWrite,
+            );
+            return .disarm;
+        }
+
+        conn.upstream_tcp.read(
+            &self.loop,
+            &conn.up_comp,
+            .{ .slice = &conn.write_buf },
+            Conn,
+            conn,
+            onTunnelUpstreamRead,
+        );
+        return .disarm;
+    }
+
+    fn sendJson(self: *Server, conn: *Conn, status: u16, reason: []const u8, body: []const u8) void {
+        const len = http.writeJsonResponse(&conn.write_buf, status, reason, body) catch {
+            self.closeConn(conn);
+            return;
+        };
+        conn.resp_len = len;
+        conn.resp_off = 0;
+        conn.is_direct_response = true;
+        self.conn_states[conn.idx] = .writing_client;
+        conn.client_tcp.write(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = conn.write_buf[0..conn.resp_len] },
+            Conn,
+            conn,
+            onClientWrite,
+        );
+    }
+
+    fn sendErrorResponse(self: *Server, conn: *Conn, status: u16, reason: []const u8, msg: []const u8) void {
+        var body_buf: [256]u8 = undefined;
+        const body = std.fmt.bufPrint(&body_buf, "{{\"error\":\"{s}\"}}", .{msg}) catch "{\"error\":\"internal\"}";
+        self.sendJson(conn, status, reason, body);
+    }
+
+    fn closeConn(self: *Server, conn: *Conn) void {
+        if (self.conn_states[conn.idx] == .closing or self.conn_states[conn.idx] == .free) return;
+        self.conn_states[conn.idx] = .closing;
+
+        if (conn.egg_counted and conn.egg_idx < config.MAX_EGGS) {
+            if (self.eggs.in_flight[conn.egg_idx] > 0) {
+                self.eggs.in_flight[conn.egg_idx] -= 1;
+            }
+            if (self.eggs.states[conn.egg_idx] == .warm) {
+                self.eggs.last_active_ms[conn.egg_idx] = egg_table.nowMs();
+            }
+            conn.egg_counted = false;
+        }
+        conn.egg_idx = NO_EGG;
+
+        if (conn.upstream_open) {
+            _ = std.c.shutdown(conn.upstream_tcp.fd, std.c.SHUT.RDWR);
+            conn.upstream_tcp.close(&self.loop, &conn.close_upstream_comp, Conn, conn, onCloseUpstream);
+        }
+        if (conn.client_open) {
+            _ = std.c.shutdown(conn.client_tcp.fd, std.c.SHUT.RDWR);
+            conn.client_tcp.close(&self.loop, &conn.close_client_comp, Conn, conn, onCloseClient);
+        }
+        if (!conn.upstream_open and !conn.client_open) {
+            self.finishCloseConn(conn);
+        }
+    }
+
+    fn onCloseUpstream(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        r: xev.CloseError!void,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        r catch {};
+        const conn = ud.?;
+        conn.upstream_open = false;
+        if (!conn.client_open) conn.server.finishCloseConn(conn);
+        return .disarm;
+    }
+
+    fn onCloseClient(
+        ud: ?*Conn,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        s: xev.TCP,
+        r: xev.CloseError!void,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = s;
+        r catch {};
+        const conn = ud.?;
+        conn.client_open = false;
+        if (!conn.upstream_open) conn.server.finishCloseConn(conn);
+        return .disarm;
+    }
+
+    fn finishCloseConn(self: *Server, conn: *Conn) void {
+        assert(self.conn_states[conn.idx] == .closing);
+        assert(!conn.client_open and !conn.upstream_open);
+        self.conn_states[conn.idx] = .free;
+        self.conn_pool.release(conn.idx);
+    }
+
+    fn onSweepTimer(
+        ud: ?*Server,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        r: xev.Timer.RunError!void,
+    ) xev.CallbackAction {
+        _ = c;
+        r catch {};
+        const self = ud.?;
+        if (self.stop_flag.load(.acquire)) {
+            loop.stop();
+            return .disarm;
+        }
+
+        const now_ms = egg_table.nowMs();
+        self.eggs.reapExited(self.io, self.cfg, self.allocator, now_ms, &self.alarms);
+
+        // 1. Check active eggs: readiness, idle hibernation, alarm sync, grace timeout.
+        for (0..config.MAX_EGGS) |i| {
+            const egg_idx: u16 = @intCast(i);
+            switch (self.eggs.states[egg_idx]) {
+                .free => {},
+                .hatching => {
+                    if (probeLoopbackPort(self.io, self.eggs.ports[egg_idx])) {
+                        self.eggs.markWarm(egg_idx, now_ms);
+                        self.wakeWaitingConns(egg_idx, true);
+                        if (self.pending_alarm[egg_idx]) {
+                            self.pending_alarm[egg_idx] = false;
+                            alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
+                            _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/alarm");
+                        }
+                    } else if (now_ms - self.eggs.hatch_started_ms[egg_idx] > config.HATCH_TIMEOUT_MS) {
+                        self.pending_alarm[egg_idx] = false;
+                        self.eggs.killSlot(egg_idx, .KILL);
+                        self.wakeWaitingConns(egg_idx, false);
+                        self.eggs.clearSlot(egg_idx);
+                    }
+                },
+                .warm => {
+                    if (alarm_mod.readAlarmFile(self.io, self.eggs.getEggDir(egg_idx))) |fire_at| {
+                        self.alarms.set(self.eggs.app_idx[egg_idx], self.eggs.getId(egg_idx), fire_at) catch {};
+                    }
+                    if (self.eggs.in_flight[egg_idx] == 0 and
+                        now_ms - self.eggs.last_active_ms[egg_idx] >= self.cfg.idle_timeout_ms)
+                    {
+                        self.eggs.beginHibernate(egg_idx, now_ms);
+                        if (!sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/hibernate")) {
+                            self.eggs.killSlot(egg_idx, .TERM);
+                        }
+                    }
+                },
+                .hibernating => {
+                    if (now_ms - self.eggs.hibernate_started_ms[egg_idx] > config.HIBERNATE_GRACE_MS) {
+                        self.eggs.killSlot(egg_idx, .KILL);
+                    }
+                },
+            }
+        }
+
+        // 2. Fire due durable alarms (waking cold eggs if needed).
+        const wall_now = alarm_mod.nowWallMs();
+        var alarm_app: u8 = 0;
+        var alarm_id_buf: [config.MAX_EGG_ID_LEN]u8 = undefined;
+        var fired: usize = 0;
+        while (fired < 16) : (fired += 1) {
+            const alarm_id = self.alarms.popDue(wall_now, &alarm_app, &alarm_id_buf) orelse break;
+            if (self.eggs.findByKey(alarm_app, alarm_id)) |egg_idx| {
+                switch (self.eggs.states[egg_idx]) {
+                    .warm => {
+                        alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
+                        self.eggs.last_active_ms[egg_idx] = now_ms;
+                        _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/alarm");
+                    },
+                    .hatching => {
+                        self.pending_alarm[egg_idx] = true;
+                    },
+                    .hibernating, .free => {},
+                }
+            } else if (self.eggs.allocateSlot(alarm_app, alarm_id, self.cfg.base_egg_port, now_ms)) |egg_idx| {
+                self.eggs.spawnProcess(egg_idx, self.io, self.cfg, self.allocator) catch {
+                    self.eggs.clearSlot(egg_idx);
+                    continue;
+                };
+                self.pending_alarm[egg_idx] = true;
+            }
+        }
+
+        self.sweep_timer.run(
+            loop,
+            &self.sweep_comp,
+            config.SWEEP_INTERVAL_MS,
+            Server,
+            self,
+            onSweepTimer,
+        );
+        return .disarm;
+    }
+
+    fn wakeWaitingConns(self: *Server, egg_idx: u16, ready: bool) void {
+        for (0..config.MAX_CONNS) |i| {
+            if (self.conn_states[i] != .waiting_hatch) continue;
+            if (self.conns[i].egg_idx != egg_idx) continue;
+
+            const conn = &self.conns[i];
+            if (ready) {
+                self.startEggForward(conn);
+            } else {
+                self.sendErrorResponse(conn, 504, "Gateway Timeout", "egg failed to hatch in time");
+            }
+        }
+    }
+};
+
+fn parseInMs(query: []const u8) ?i64 {
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |kv| {
+        if (std.mem.startsWith(u8, kv, "in_ms=")) {
+            const v = std.fmt.parseInt(i64, kv["in_ms=".len..], 10) catch return null;
+            return @max(0, v);
+        }
+    }
+    return null;
+}
+
+fn probeLoopbackPort(io: std.Io, port: u16) bool {
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return false;
+    const stream = addr.connect(io, .{ .mode = .stream }) catch return false;
+    stream.close(io);
+    return true;
+}
+
+fn sendInternalPost(io: std.Io, port: u16, path: []const u8) bool {
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return false;
+    const stream = addr.connect(io, .{ .mode = .stream }) catch return false;
+    defer stream.close(io);
+
+    var req_buf: [256]u8 = undefined;
+    const req = std.fmt.bufPrint(
+        &req_buf,
+        "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        .{path},
+    ) catch return false;
+
+    var wbuf: [256]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    w.interface.writeAll(req) catch return false;
+    w.interface.flush() catch return false;
+    return true;
+}

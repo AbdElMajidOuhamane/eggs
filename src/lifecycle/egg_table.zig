@@ -1,0 +1,468 @@
+//! SoA process table and deterministic lifecycle state machine for Fairyfly Eggs.
+//! Supports multi-app routing, durable alarms, and optional S3/R2 snapshot sync.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const config = @import("../core/config.zig");
+const pool_mod = @import("../core/pool.zig");
+const lease = @import("../storage/lease.zig");
+const http = @import("../net/http.zig");
+const alarm_mod = @import("alarm.zig");
+const storage = @import("../storage/s3.zig");
+
+pub const EggState = enum(u8) {
+    free = 0,
+    hatching = 1,
+    warm = 2,
+    hibernating = 3,
+};
+
+comptime {
+    assert(@sizeOf(EggState) == 1);
+    assert(@alignOf(EggState) == 1);
+}
+
+pub fn nowMs() i64 {
+    var ts: std.c.timespec = undefined;
+    const rc = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    assert(rc == 0);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+pub const EggTable = struct {
+    // Hot SoA columns (scanned during routing and 100ms sweep).
+    states: [config.MAX_EGGS]EggState = @splat(.free),
+    app_idx: [config.MAX_EGGS]u8 = @splat(0),
+    ports: [config.MAX_EGGS]u16 = @splat(0),
+    in_flight: [config.MAX_EGGS]u16 = @splat(0),
+    pids: [config.MAX_EGGS]std.posix.pid_t = @splat(0),
+    last_active_ms: [config.MAX_EGGS]i64 = @splat(0),
+    hatch_started_ms: [config.MAX_EGGS]i64 = @splat(0),
+    hibernate_started_ms: [config.MAX_EGGS]i64 = @splat(0),
+    epochs: [config.MAX_EGGS]u64 = @splat(0),
+
+    // Cold columns (touched only on hatch, reap, and /_eggs/list).
+    ids: [config.MAX_EGGS][config.MAX_EGG_ID_LEN]u8 = undefined,
+    id_lens: [config.MAX_EGGS]u8 = @splat(0),
+    egg_dirs: [config.MAX_EGGS][config.MAX_PATH_BYTES]u8 = undefined,
+    egg_dir_lens: [config.MAX_EGGS]u16 = @splat(0),
+    etags: [config.MAX_EGGS][storage.MAX_ETAG_LEN]u8 = undefined,
+    etag_lens: [config.MAX_EGGS]u8 = @splat(0),
+
+    pool: pool_mod.StaticSlotPool(config.MAX_EGGS) = .{},
+
+    spawns_total: u64 = 0,
+    hibernations_total: u64 = 0,
+    crashes_total: u64 = 0,
+    s3_pulls_total: u64 = 0,
+    s3_pushes_total: u64 = 0,
+
+    pub fn init(self: *EggTable) void {
+        self.pool.init();
+        self.states = @splat(.free);
+        self.app_idx = @splat(0);
+        self.ports = @splat(0);
+        self.in_flight = @splat(0);
+        self.pids = @splat(0);
+        self.last_active_ms = @splat(0);
+        self.hatch_started_ms = @splat(0);
+        self.hibernate_started_ms = @splat(0);
+        self.epochs = @splat(0);
+        self.id_lens = @splat(0);
+        self.egg_dir_lens = @splat(0);
+        self.etag_lens = @splat(0);
+        self.spawns_total = 0;
+        self.hibernations_total = 0;
+        self.crashes_total = 0;
+        self.s3_pulls_total = 0;
+        self.s3_pushes_total = 0;
+    }
+
+    pub fn getId(self: *const EggTable, idx: u16) []const u8 {
+        assert(idx < config.MAX_EGGS);
+        const len = self.id_lens[idx];
+        assert(len <= config.MAX_EGG_ID_LEN);
+        return self.ids[idx][0..len];
+    }
+
+    pub fn getEggDir(self: *const EggTable, idx: u16) []const u8 {
+        assert(idx < config.MAX_EGGS);
+        const len = self.egg_dir_lens[idx];
+        assert(len <= config.MAX_PATH_BYTES);
+        return self.egg_dirs[idx][0..len];
+    }
+
+    pub fn getEtag(self: *const EggTable, idx: u16) []const u8 {
+        assert(idx < config.MAX_EGGS);
+        const len = self.etag_lens[idx];
+        assert(len <= storage.MAX_ETAG_LEN);
+        return self.etags[idx][0..len];
+    }
+
+    pub fn findByKey(self: *const EggTable, app_i: u8, id: []const u8) ?u16 {
+        if (!http.isValidEggId(id)) return null;
+        for (0..config.MAX_EGGS) |i| {
+            if (self.states[i] == .free) continue;
+            if (self.app_idx[i] == app_i and self.id_lens[i] == id.len and
+                std.mem.eql(u8, self.ids[i][0..id.len], id))
+            {
+                return @intCast(i);
+            }
+        }
+        return null;
+    }
+
+    pub fn allocateSlot(
+        self: *EggTable,
+        app_i: u8,
+        id: []const u8,
+        base_port: u16,
+        now_ms: i64,
+    ) ?u16 {
+        assert(http.isValidEggId(id));
+        assert(self.findByKey(app_i, id) == null);
+
+        const idx = self.pool.acquire() orelse return null;
+        assert(self.states[idx] == .free);
+
+        self.states[idx] = .hatching;
+        self.app_idx[idx] = app_i;
+        self.ports[idx] = base_port + idx;
+        self.in_flight[idx] = 0;
+        self.pids[idx] = 0;
+        self.last_active_ms[idx] = now_ms;
+        self.hatch_started_ms[idx] = now_ms;
+        self.hibernate_started_ms[idx] = 0;
+        self.epochs[idx] = 0;
+
+        @memcpy(self.ids[idx][0..id.len], id);
+        self.id_lens[idx] = @intCast(id.len);
+        self.egg_dir_lens[idx] = 0;
+        self.etag_lens[idx] = 0;
+
+        assert(self.states[idx] == .hatching);
+        assert(self.pool.isInUse(idx));
+        return idx;
+    }
+
+    pub fn spawnProcess(
+        self: *EggTable,
+        idx: u16,
+        io: std.Io,
+        cfg: config.Config,
+        allocator: std.mem.Allocator,
+    ) !void {
+        assert(idx < config.MAX_EGGS);
+        assert(self.states[idx] == .hatching);
+        assert(self.pids[idx] == 0);
+
+        const app_i = self.app_idx[idx];
+        assert(app_i < cfg.app_count);
+        const app_spec = cfg.apps[app_i];
+        const egg_id = self.getId(idx);
+        const port = self.ports[idx];
+        const now_ms = nowMs();
+
+        var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+        const paths = try lease.prepareEggDir(
+            io,
+            cfg.data_dir,
+            app_spec.name,
+            egg_id,
+            &self.egg_dirs[idx],
+            &db_buf,
+        );
+        self.egg_dir_lens[idx] = @intCast(paths.egg_dir.len);
+
+        // If S3/R2 is configured, acquire conditional CAS lease and pull snapshot before boot.
+        if (cfg.s3Enabled()) {
+            const rlease = try storage.acquireRemoteLease(
+                io,
+                allocator,
+                cfg,
+                app_spec.name,
+                egg_id,
+                std.c.getpid(),
+                now_ms,
+            );
+            self.epochs[idx] = rlease.epoch;
+            self.etag_lens[idx] = rlease.etag_len;
+            if (rlease.etag_len > 0) {
+                @memcpy(self.etags[idx][0..rlease.etag_len], rlease.etag[0..rlease.etag_len]);
+            }
+            if (try storage.pullSnapshot(io, allocator, cfg, app_spec.name, egg_id, paths.db_path)) {
+                self.s3_pulls_total += 1;
+            }
+        }
+
+        var entry_abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+        const entry_abs = resolvePath(io, app_spec.entry_path, &entry_abs_buf);
+        const entry_dir = std.fs.path.dirname(entry_abs) orelse ".";
+
+        var boot_abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+        const boot_abs = resolvePath(io, cfg.boot_js_path, &boot_abs_buf);
+        const boot_dir = std.fs.path.dirname(boot_abs) orelse ".";
+
+        var allow_read_buf: [config.MAX_PATH_BYTES * 3]u8 = undefined;
+        const allow_read = try std.fmt.bufPrint(
+            &allow_read_buf,
+            "--allow-read={s},{s},{s}",
+            .{ paths.egg_dir, entry_dir, boot_dir },
+        );
+
+        var allow_write_buf: [config.MAX_PATH_BYTES + 32]u8 = undefined;
+        const allow_write = try std.fmt.bufPrint(
+            &allow_write_buf,
+            "--allow-write={s}",
+            .{paths.egg_dir},
+        );
+
+        var allow_net_buf: [512]u8 = undefined;
+        const allow_net = if (cfg.extra_allow_net) |extra|
+            try std.fmt.bufPrint(&allow_net_buf, "--allow-net=127.0.0.1:{d},{s}", .{ port, extra })
+        else
+            try std.fmt.bufPrint(&allow_net_buf, "--allow-net=127.0.0.1:{d}", .{port});
+
+        var max_heap_buf: [64]u8 = undefined;
+        const max_heap = try std.fmt.bufPrint(&max_heap_buf, "--max-heap={s}", .{cfg.max_heap});
+
+        var max_stack_buf: [64]u8 = undefined;
+        const max_stack = try std.fmt.bufPrint(&max_stack_buf, "--max-stack={s}", .{cfg.max_stack});
+
+        var cpu_budget_buf: [64]u8 = undefined;
+        const cpu_budget = try std.fmt.bufPrint(&cpu_budget_buf, "--cpu-budget={d}", .{cfg.cpu_budget_ms});
+
+        var max_log_buf: [64]u8 = undefined;
+        const max_log = try std.fmt.bufPrint(&max_log_buf, "--max-log-bytes={s}", .{cfg.max_log_bytes});
+
+        var max_conn_buf: [64]u8 = undefined;
+        const max_conn = try std.fmt.bufPrint(&max_conn_buf, "--max-connections={d}", .{cfg.max_connections});
+
+        var argv_buf: [16][]const u8 = undefined;
+        var argc: usize = 0;
+        argv_buf[argc] = cfg.ff_bin;
+        argc += 1;
+        argv_buf[argc] = boot_abs;
+        argc += 1;
+        argv_buf[argc] = allow_read;
+        argc += 1;
+        argv_buf[argc] = allow_write;
+        argc += 1;
+        argv_buf[argc] = allow_net;
+        argc += 1;
+        argv_buf[argc] = "--allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR";
+        argc += 1;
+        argv_buf[argc] = max_heap;
+        argc += 1;
+        argv_buf[argc] = max_stack;
+        argc += 1;
+        argv_buf[argc] = cpu_budget;
+        argc += 1;
+        argv_buf[argc] = max_log;
+        argc += 1;
+        argv_buf[argc] = max_conn;
+        argc += 1;
+        if (cfg.deny_private_net) {
+            argv_buf[argc] = "--deny-private-net";
+            argc += 1;
+        }
+        if (cfg.enable_sandbox and builtin.os.tag == .linux) {
+            argv_buf[argc] = "--simple-sandbox";
+            argc += 1;
+        }
+
+        var env_map = std.process.Environ.Map.init(allocator);
+        defer env_map.deinit();
+
+        var port_str_buf: [16]u8 = undefined;
+        const port_str = try std.fmt.bufPrint(&port_str_buf, "{d}", .{port});
+
+        var parent_pid_buf: [32]u8 = undefined;
+        const parent_pid_str = try std.fmt.bufPrint(&parent_pid_buf, "{d}", .{std.c.getpid()});
+
+        try env_map.put("EGG_ID", egg_id);
+        try env_map.put("EGG_PORT", port_str);
+        try env_map.put("EGG_DB", paths.db_path);
+        try env_map.put("EGG_ENTRY", entry_abs);
+        try env_map.put("EGG_DIR", paths.egg_dir);
+        try env_map.put("FF_WATCH_PARENT", parent_pid_str);
+
+        if (std.c.getenv("PATH")) |path_c| {
+            try env_map.put("PATH", std.mem.span(path_c));
+        }
+
+        const child = try std.process.spawn(io, .{
+            .argv = argv_buf[0..argc],
+            .environ_map = &env_map,
+            .stdin = .ignore,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        });
+
+        const pid = child.id.?;
+        self.pids[idx] = pid;
+        self.spawns_total += 1;
+
+        const acquired = try lease.acquireLease(io, paths.egg_dir, pid, now_ms);
+        if (!cfg.s3Enabled()) {
+            self.epochs[idx] = acquired.epoch;
+        }
+    }
+
+    pub fn markWarm(self: *EggTable, idx: u16, now_ms: i64) void {
+        assert(idx < config.MAX_EGGS);
+        assert(self.states[idx] == .hatching);
+        self.states[idx] = .warm;
+        self.last_active_ms[idx] = now_ms;
+    }
+
+    pub fn beginHibernate(self: *EggTable, idx: u16, now_ms: i64) void {
+        assert(idx < config.MAX_EGGS);
+        assert(self.states[idx] == .warm);
+        assert(self.in_flight[idx] == 0);
+        self.states[idx] = .hibernating;
+        self.hibernate_started_ms[idx] = now_ms;
+    }
+
+    pub fn killSlot(self: *const EggTable, idx: u16, sig: std.posix.SIG) void {
+        assert(idx < config.MAX_EGGS);
+        const pid = self.pids[idx];
+        if (pid <= 0) return;
+        std.posix.kill(pid, sig) catch {};
+    }
+
+    pub fn clearSlot(self: *EggTable, idx: u16) void {
+        assert(idx < config.MAX_EGGS);
+        assert(self.states[idx] != .free);
+
+        self.states[idx] = .free;
+        self.app_idx[idx] = 0;
+        self.ports[idx] = 0;
+        self.in_flight[idx] = 0;
+        self.pids[idx] = 0;
+        self.last_active_ms[idx] = 0;
+        self.hatch_started_ms[idx] = 0;
+        self.hibernate_started_ms[idx] = 0;
+        self.epochs[idx] = 0;
+        self.id_lens[idx] = 0;
+        self.egg_dir_lens[idx] = 0;
+        self.etag_lens[idx] = 0;
+        self.pool.release(idx);
+    }
+
+    pub fn reapExited(
+        self: *EggTable,
+        io: std.Io,
+        cfg: config.Config,
+        allocator: std.mem.Allocator,
+        now_ms: i64,
+        alarms: ?*alarm_mod.AlarmTable,
+    ) void {
+        var iter: usize = 0;
+        while (iter < config.MAX_EGGS) : (iter += 1) {
+            var status: c_int = 0;
+            const pid = std.c.waitpid(-1, &status, std.c.W.NOHANG);
+            if (pid <= 0) break;
+
+            const slot_idx = self.findByPid(pid) orelse continue;
+            const egg_dir = self.getEggDir(slot_idx);
+            const app_i = self.app_idx[slot_idx];
+            const egg_id = self.getId(slot_idx);
+
+            if (alarms) |al| {
+                if (alarm_mod.readAlarmFile(io, egg_dir)) |fire_at| {
+                    al.set(app_i, egg_id, fire_at) catch {};
+                }
+            }
+
+            lease.releaseLease(io, egg_dir, self.epochs[slot_idx], now_ms);
+
+            const ustatus: u32 = @bitCast(status);
+            const clean_exit = std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0;
+            if (self.states[slot_idx] == .hibernating and clean_exit) {
+                self.hibernations_total += 1;
+                if (cfg.s3Enabled()) {
+                    var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+                    if (std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir})) |db_path| {
+                        storage.pushSnapshot(io, allocator, cfg, cfg.apps[app_i].name, egg_id, db_path) catch |err| {
+                            std.debug.print("eggs: S3 push failed for '{s}': {s}\n", .{ egg_id, @errorName(err) });
+                        };
+                        self.s3_pushes_total += 1;
+                    } else |_| {}
+                    storage.releaseRemoteLease(
+                        io,
+                        allocator,
+                        cfg,
+                        cfg.apps[app_i].name,
+                        egg_id,
+                        self.epochs[slot_idx],
+                        self.getEtag(slot_idx),
+                        now_ms,
+                    );
+                }
+            } else {
+                self.crashes_total += 1;
+            }
+            self.clearSlot(slot_idx);
+        }
+    }
+
+    pub fn terminateAll(self: *EggTable, io: std.Io, cfg: config.Config, allocator: std.mem.Allocator) void {
+        for (0..config.MAX_EGGS) |i| {
+            if (self.states[i] == .free) continue;
+            self.killSlot(@intCast(i), .TERM);
+        }
+
+        const ts = std.c.timespec{ .sec = 0, .nsec = 50_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+        self.reapExited(io, cfg, allocator, nowMs(), null);
+
+        for (0..config.MAX_EGGS) |i| {
+            if (self.states[i] == .free) continue;
+            self.killSlot(@intCast(i), .KILL);
+        }
+        self.reapExited(io, cfg, allocator, nowMs(), null);
+    }
+
+    fn findByPid(self: *const EggTable, pid: std.posix.pid_t) ?u16 {
+        assert(pid > 0);
+        for (0..config.MAX_EGGS) |i| {
+            if (self.states[i] != .free and self.pids[i] == pid) {
+                return @intCast(i);
+            }
+        }
+        return null;
+    }
+};
+
+fn resolvePath(io: std.Io, path: []const u8, out: *[config.MAX_PATH_BYTES]u8) []const u8 {
+    const n = std.Io.Dir.cwd().realPathFile(io, path, out) catch {
+        const len = @min(path.len, out.len);
+        @memcpy(out[0..len], path[0..len]);
+        return out[0..len];
+    };
+    return out[0..n];
+}
+
+test "EggTable multi-app allocate, warm, hibernate, clear" {
+    var table: EggTable = undefined;
+    table.init();
+
+    const idx1 = table.allocateSlot(0, "alpha", 19000, 1000) orelse unreachable;
+    const idx2 = table.allocateSlot(1, "alpha", 19000, 1000) orelse unreachable;
+    try std.testing.expect(idx1 != idx2);
+    try std.testing.expectEqual(@as(?u16, idx1), table.findByKey(0, "alpha"));
+    try std.testing.expectEqual(@as(?u16, idx2), table.findByKey(1, "alpha"));
+
+    table.markWarm(idx1, 1010);
+    try std.testing.expectEqual(EggState.warm, table.states[idx1]);
+
+    table.beginHibernate(idx1, 5000);
+    try std.testing.expectEqual(EggState.hibernating, table.states[idx1]);
+
+    table.clearSlot(idx1);
+    try std.testing.expectEqual(EggState.free, table.states[idx1]);
+    try std.testing.expectEqual(@as(?u16, null), table.findByKey(0, "alpha"));
+    try std.testing.expectEqual(@as(?u16, idx2), table.findByKey(1, "alpha"));
+}
