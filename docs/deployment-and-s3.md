@@ -44,33 +44,44 @@ On Linux, `eggs` enables Fairyfly's `--simple-sandbox` by default (Landlock LSM 
 
 ---
 
-## S3 / R2 / MinIO Snapshot Sync & Conditional Leases
+## S3 / R2 / MinIO Snapshot Sync, Periodic WAL Backup & Cross-Node Forwarding
 
-When `--s3-endpoint` and `--s3-bucket` are provided, `eggs` coordinates Egg ownership and durable SQLite snapshots across nodes using HTTP/1.1 + AWS SigV4:
+`eggs` supports direct **HTTP and HTTPS (TLS 1.2/1.3)** S3/R2 endpoints with AWS SigV4 signing, periodic WAL backups (`--backup-ms`), and transparent cross-node forwarding (`--advertise-addr`):
 
 ```sh
 ./zig-out/bin/eggs \
   --entry examples/counter.js \
-  --s3-endpoint http://127.0.0.1:9000 \
+  --s3-endpoint https://your-account.r2.cloudflarestorage.com \
   --s3-bucket eggs-state \
-  --s3-region us-east-1 \
-  --s3-access-key minioadmin \
-  --s3-secret-key minioadmin \
-  --node-id node-1
+  --s3-region auto \
+  --s3-access-key "$R2_ACCESS_KEY" \
+  --s3-secret-key "$R2_SECRET_KEY" \
+  --backup-ms 5000 \
+  --node-id node-1 \
+  --advertise-addr 10.0.0.11:8787
 ```
 
 ### How It Works
 
-1. **Pre-Hatch Lease (CAS)**:
-   - `GET /<bucket>/eggs/<app>/<id>/lease.json` reads the current `epoch` and `ETag`.
-   - `PUT` writes `epoch + 1` with `If-None-Match: *` (first boot) or `If-Match: <etag>` (existing).
-   - If another node acquired the lease concurrently, S3 returns `412 Precondition Failed` and `eggs` aborts hatch with `409 Conflict` to prevent split-brain.
+1. **Pre-Hatch Lease (CAS) & Cross-Node Forwarding**:
+   - `GET /<bucket>/eggs/<app>/<id>/lease.json` checks if an active peer already owns the Egg. If another node owns it (`"state":"active"` and `"node" != node_id`), the receiving node transparently proxies the HTTP/WebSocket request to the owner's `addr` (with an `X-Eggs-Forwarded: 1` loop guard).
+   - Otherwise `PUT` writes `epoch + 1` with `If-None-Match: *` (first boot) or `If-Match: <etag>` (existing).
 2. **Pre-Hatch Snapshot Pull**:
    - `GET /<bucket>/eggs/<app>/<id>/egg.db` downloads the latest SQLite database and atomically renames it into `<egg_dir>/egg.db` before spawning `ff`.
-3. **Post-Hibernate Snapshot Push**:
+3. **Periodic WAL Backup (`--backup-ms`)**:
+   - While an Egg is warm, `eggs` periodically triggers `PRAGMA wal_checkpoint(PASSIVE)` and uploads `egg.db` to S3/R2 so committed writes survive sudden node failure.
+4. **Post-Hibernate Snapshot Push**:
    - After `ff` runs `PRAGMA wal_checkpoint(TRUNCATE)` and exits `0`, `eggs` uploads `egg.db` via `PUT` and updates `lease.json` to `state: "hibernated"`.
 
-> **Note**: `src/storage/s3.zig` speaks plain `http://` (ideal for VPC-local MinIO/R2 gateways or a local TLS sidecar like `stunnel`/Caddy). Snapshot size is capped at `MAX_SNAPSHOT_BYTES` (`32 MB` in `src/core/config.zig`).
+## Observability & One-Command Deploy
+
+- **Structured JSONL Logs**: Daemon and Egg lifecycle events (`daemon_start`, `egg_hatch`, `egg_hibernate`, `egg_crash`, `s3_backup`, `peer_forward`, `app_deploy`) are emitted as JSON lines to `stderr`.
+- **Prometheus Metrics**: Scrape `GET /_eggs/metrics` for `eggs_active_eggs`, `eggs_requests_total`, `eggs_spawns_total`, `eggs_s3_backups_total`, `eggs_peer_forwards_total`, and `eggs_deploys_total`.
+- **Zero-Downtime Rolling Deploy**:
+  ```sh
+  ./zig-out/bin/eggs deploy --target http://127.0.0.1:8787 --app default --entry ./v2.js
+  ```
+  Idle Eggs hibernate immediately; busy Eggs drain in-flight requests and reload on the next request.
 
 ---
 

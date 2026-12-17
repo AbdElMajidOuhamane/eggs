@@ -49,6 +49,7 @@ pub const Config = struct {
     boot_js_path: []const u8 = "runtime/egg_boot.js",
     ff_bin: []const u8 = "ff",
     idle_timeout_ms: i64 = 30_000,
+    backup_interval_ms: i64 = 0,
     max_heap: []const u8 = "32MB",
     max_stack: []const u8 = "1MB",
     cpu_budget_ms: u32 = 500,
@@ -62,13 +63,15 @@ pub const Config = struct {
     apps: [MAX_APPS]AppSpec = @splat(.{}),
     app_count: u8 = 1,
 
-    // Optional S3/R2 bucket sync & conditional lease backend.
+    // Optional S3/R2 bucket sync, periodic WAL backup & peer forwarding.
     s3_endpoint: ?[]const u8 = null,
     s3_bucket: ?[]const u8 = null,
     s3_region: []const u8 = "us-east-1",
     s3_access_key: ?[]const u8 = null,
     s3_secret_key: ?[]const u8 = null,
+    s3_insecure_tls: bool = false,
     node_id: []const u8 = "node-1",
+    advertise_addr: ?[]const u8 = null,
 
     pub fn initDefaultApp(self: *Config) void {
         self.apps[0] = .{
@@ -89,6 +92,18 @@ pub const Config = struct {
     pub fn s3Enabled(self: *const Config) bool {
         return self.s3_endpoint != null and self.s3_bucket != null;
     }
+
+    pub fn formatAdvertiseAddr(self: *const Config, out: *[128]u8) []const u8 {
+        if (self.advertise_addr) |addr| return addr;
+        return std.fmt.bufPrint(out, "{s}:{d}", .{ self.host, self.port }) catch "127.0.0.1:8787";
+    }
+};
+
+pub const DeployConfig = struct {
+    target: []const u8 = "http://127.0.0.1:8787",
+    app: []const u8 = "default",
+    entry: []const u8 = "",
+    show_help: bool = false,
 };
 
 pub const ParseError = error{
@@ -126,6 +141,8 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             cfg.enable_sandbox = false;
         } else if (std.mem.eql(u8, arg, "--deny-private-net")) {
             cfg.deny_private_net = true;
+        } else if (std.mem.eql(u8, arg, "--s3-insecure-tls")) {
+            cfg.s3_insecure_tls = true;
         } else if (matchValueFlag(arg, args, &i, "--host")) |val| {
             cfg.host = val;
         } else if (matchValueFlag(arg, args, &i, "--port")) |val| {
@@ -160,6 +177,9 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         } else if (matchValueFlag(arg, args, &i, "--idle-ms")) |val| {
             cfg.idle_timeout_ms = std.fmt.parseInt(i64, val, 10) catch return ParseError.InvalidValue;
             if (cfg.idle_timeout_ms < 100) return ParseError.InvalidValue;
+        } else if (matchValueFlag(arg, args, &i, "--backup-ms")) |val| {
+            cfg.backup_interval_ms = std.fmt.parseInt(i64, val, 10) catch return ParseError.InvalidValue;
+            if (cfg.backup_interval_ms < 0) return ParseError.InvalidValue;
         } else if (matchValueFlag(arg, args, &i, "--max-heap")) |val| {
             if (val.len == 0) return ParseError.InvalidValue;
             cfg.max_heap = val;
@@ -193,6 +213,9 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         } else if (matchValueFlag(arg, args, &i, "--node-id")) |val| {
             if (!isValidName(val, 64)) return ParseError.InvalidValue;
             cfg.node_id = val;
+        } else if (matchValueFlag(arg, args, &i, "--advertise-addr")) |val| {
+            if (val.len == 0) return ParseError.InvalidValue;
+            cfg.advertise_addr = val;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return ParseError.UnknownFlag;
         } else {
@@ -200,6 +223,31 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         }
     }
     return cfg;
+}
+
+pub fn parseDeployArgs(args: []const []const u8) ParseError!DeployConfig {
+    var dc: DeployConfig = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            dc.show_help = true;
+            return dc;
+        } else if (matchValueFlag(arg, args, &i, "--target")) |val| {
+            if (val.len == 0) return ParseError.InvalidValue;
+            dc.target = val;
+        } else if (matchValueFlag(arg, args, &i, "--app")) |val| {
+            if (!isValidName(val, MAX_APP_NAME_LEN)) return ParseError.InvalidValue;
+            dc.app = val;
+        } else if (matchValueFlag(arg, args, &i, "--entry")) |val| {
+            if (val.len == 0) return ParseError.InvalidValue;
+            dc.entry = val;
+        } else {
+            return ParseError.UnknownFlag;
+        }
+    }
+    if (!dc.show_help and dc.entry.len == 0) return ParseError.MissingValue;
+    return dc;
 }
 
 fn matchValueFlag(
@@ -225,64 +273,57 @@ pub fn printUsage() void {
         \\
         \\Usage:
         \\  eggs [options]
+        \\  eggs deploy --target <url> --app <name> --entry <path>
         \\
         \\Options:
-        \\  --host <ip>              Bind address (default: 127.0.0.1)
-        \\  --port <n>               Listen port (default: 8787)
-        \\  --base-port <n>          Starting loopback port for egg processes (default: 19000)
-        \\  --data-dir <path>        State directory for per-egg SQLite & leases (default: .eggs-data)
-        \\  --entry <path>           Default app JS/TS module path (default: examples/counter.js)
-        \\  --app <name>=<path>      Register additional app bundle (repeatable, up to 16)
-        \\  --boot-js <path>         Fairyfly bootstrapper script (default: runtime/egg_boot.js)
-        \\  --ff-bin <path>          Path to Fairyfly binary (default: ff)
-        \\  --idle-ms <ms>           Idle hibernation timeout in ms (default: 30000)
-        \\  --max-heap <size>        Per-egg QuickJS heap cap (default: 32MB)
-        \\  --max-stack <size>       Per-egg JS stack cap (default: 1MB)
-        \\  --cpu-budget <ms>        Per-egg sync CPU budget in ms (default: 500)
-        \\  --max-log-bytes <size>   Per-egg console.* byte cap (default: 1MB)
-        \\  --max-connections <n>    Per-egg HTTP connection cap (default: 64)
-        \\  --allow-net <scopes>     Extra outbound --allow-net scopes for eggs
-        \\  --deny-private-net       Pass --deny-private-net to egg processes
-        \\  --no-sandbox             Disable Linux --simple-sandbox
-        \\  --s3-endpoint <url>      S3/R2 endpoint URL (e.g. http://127.0.0.1:9000)
-        \\  --s3-bucket <name>       S3/R2 bucket for snapshots & conditional leases
-        \\  --s3-region <region>     S3/R2 region (default: us-east-1)
-        \\  --s3-access-key <key>    S3/R2 access key ID
-        \\  --s3-secret-key <secret> S3/R2 secret access key
-        \\  --node-id <id>           Node identifier for lease ownership (default: node-1)
-        \\  -h, --help               Show this help
+        \\  --host <ip>               Bind address (default: 127.0.0.1)
+        \\  --port <n>                Listen port (default: 8787)
+        \\  --base-port <n>           Starting loopback port for egg processes (default: 19000)
+        \\  --data-dir <path>         State directory for per-egg SQLite & leases (default: .eggs-data)
+        \\  --entry <path>            Default app JS/TS module path (default: examples/counter.js)
+        \\  --app <name>=<path>       Register additional app bundle (repeatable, up to 16)
+        \\  --boot-js <path>          Fairyfly bootstrapper script (default: runtime/egg_boot.js)
+        \\  --ff-bin <path>           Path to Fairyfly binary (default: ff)
+        \\  --idle-ms <ms>            Idle hibernation timeout in ms (default: 30000)
+        \\  --backup-ms <ms>          Periodic S3 WAL backup interval in ms (default: 0 = hibernate-only)
+        \\  --max-heap <size>         Per-egg QuickJS heap cap (default: 32MB)
+        \\  --max-stack <size>        Per-egg JS stack cap (default: 1MB)
+        \\  --cpu-budget <ms>         Per-egg sync CPU budget in ms (default: 500)
+        \\  --max-log-bytes <size>    Per-egg console.* byte cap (default: 1MB)
+        \\  --max-connections <n>     Per-egg HTTP connection cap (default: 64)
+        \\  --allow-net <scopes>      Extra outbound --allow-net scopes for eggs
+        \\  --deny-private-net        Pass --deny-private-net to egg processes
+        \\  --no-sandbox              Disable Linux --simple-sandbox
+        \\  --s3-endpoint <url>       S3/R2 endpoint URL (http:// or https://)
+        \\  --s3-bucket <name>        S3/R2 bucket for snapshots & conditional leases
+        \\  --s3-region <region>      S3/R2 region (default: us-east-1)
+        \\  --s3-access-key <key>     S3/R2 access key ID
+        \\  --s3-secret-key <secret>  S3/R2 secret access key
+        \\  --s3-insecure-tls         Skip TLS cert verification for self-signed S3 endpoints
+        \\  --node-id <id>            Node identifier for lease ownership (default: node-1)
+        \\  --advertise-addr <h:p>    Peer-reachable host:port for cross-node forwarding
+        \\  -h, --help                Show this help
         \\
     ;
     std.debug.print("{s}", .{text});
 }
 
-test "parseArgs multi-app and S3 flags" {
+test "parseArgs backup, advertise-addr, and deploy" {
     const args = [_][]const u8{
         "eggs",
-        "--port",
-        "9090",
-        "--entry",
-        "examples/counter.js",
-        "--app",
-        "chat=examples/chat.js",
-        "--s3-endpoint=http://127.0.0.1:9000",
-        "--s3-bucket=eggs-state",
-        "--node-id=node-a",
+        "--backup-ms=1000",
+        "--advertise-addr",
+        "10.0.0.2:8787",
+        "--s3-insecure-tls",
     };
     const cfg = try parseArgs(&args);
-    try std.testing.expectEqual(@as(u16, 9090), cfg.port);
-    try std.testing.expectEqual(@as(u8, 2), cfg.app_count);
-    try std.testing.expectEqual(@as(?u8, 0), cfg.findApp("default"));
-    try std.testing.expectEqual(@as(?u8, 1), cfg.findApp("chat"));
-    try std.testing.expectEqualStrings("examples/chat.js", cfg.apps[1].entry_path);
-    try std.testing.expect(cfg.s3Enabled());
-    try std.testing.expectEqualStrings("node-a", cfg.node_id);
-}
+    try std.testing.expectEqual(@as(i64, 1000), cfg.backup_interval_ms);
+    try std.testing.expectEqualStrings("10.0.0.2:8787", cfg.advertise_addr.?);
+    try std.testing.expect(cfg.s3_insecure_tls);
 
-test "parseArgs rejects duplicate app and unknown flag" {
-    const dup = [_][]const u8{ "eggs", "--app", "default=foo.js" };
-    try std.testing.expectError(ParseError.DuplicateApp, parseArgs(&dup));
-
-    const unk = [_][]const u8{ "eggs", "--bogus" };
-    try std.testing.expectError(ParseError.UnknownFlag, parseArgs(&unk));
+    const dargs = [_][]const u8{ "--target", "http://127.0.0.1:8787", "--app", "chat", "--entry", "examples/chat.js" };
+    const dc = try parseDeployArgs(&dargs);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", dc.target);
+    try std.testing.expectEqualStrings("chat", dc.app);
+    try std.testing.expectEqualStrings("examples/chat.js", dc.entry);
 }

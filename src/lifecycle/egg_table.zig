@@ -1,11 +1,13 @@
 //! SoA process table and deterministic lifecycle state machine for Fairyfly Eggs.
-//! Supports multi-app routing, durable alarms, and optional S3/R2 snapshot sync.
+//! Supports multi-app routing, durable alarms, S3/R2 snapshot sync, periodic WAL backups,
+//! rolling reload, and peer owner discovery.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const config = @import("../core/config.zig");
 const pool_mod = @import("../core/pool.zig");
+const log = @import("../core/log.zig");
 const lease = @import("../storage/lease.zig");
 const http = @import("../net/http.zig");
 const alarm_mod = @import("alarm.zig");
@@ -16,6 +18,11 @@ pub const EggState = enum(u8) {
     hatching = 1,
     warm = 2,
     hibernating = 3,
+};
+
+pub const SpawnOutcome = union(enum) {
+    spawned,
+    owned_by_peer: storage.PeerOwner,
 };
 
 comptime {
@@ -40,6 +47,8 @@ pub const EggTable = struct {
     last_active_ms: [config.MAX_EGGS]i64 = @splat(0),
     hatch_started_ms: [config.MAX_EGGS]i64 = @splat(0),
     hibernate_started_ms: [config.MAX_EGGS]i64 = @splat(0),
+    last_backup_ms: [config.MAX_EGGS]i64 = @splat(0),
+    reload_pending: [config.MAX_EGGS]bool = @splat(false),
     epochs: [config.MAX_EGGS]u64 = @splat(0),
 
     // Cold columns (touched only on hatch, reap, and /_eggs/list).
@@ -57,6 +66,7 @@ pub const EggTable = struct {
     crashes_total: u64 = 0,
     s3_pulls_total: u64 = 0,
     s3_pushes_total: u64 = 0,
+    s3_backups_total: u64 = 0,
 
     pub fn init(self: *EggTable) void {
         self.pool.init();
@@ -68,6 +78,8 @@ pub const EggTable = struct {
         self.last_active_ms = @splat(0);
         self.hatch_started_ms = @splat(0);
         self.hibernate_started_ms = @splat(0);
+        self.last_backup_ms = @splat(0);
+        self.reload_pending = @splat(false);
         self.epochs = @splat(0);
         self.id_lens = @splat(0);
         self.egg_dir_lens = @splat(0);
@@ -77,6 +89,7 @@ pub const EggTable = struct {
         self.crashes_total = 0;
         self.s3_pulls_total = 0;
         self.s3_pushes_total = 0;
+        self.s3_backups_total = 0;
     }
 
     pub fn getId(self: *const EggTable, idx: u16) []const u8 {
@@ -134,6 +147,8 @@ pub const EggTable = struct {
         self.last_active_ms[idx] = now_ms;
         self.hatch_started_ms[idx] = now_ms;
         self.hibernate_started_ms[idx] = 0;
+        self.last_backup_ms[idx] = now_ms;
+        self.reload_pending[idx] = false;
         self.epochs[idx] = 0;
 
         @memcpy(self.ids[idx][0..id.len], id);
@@ -152,7 +167,7 @@ pub const EggTable = struct {
         io: std.Io,
         cfg: config.Config,
         allocator: std.mem.Allocator,
-    ) !void {
+    ) !SpawnOutcome {
         assert(idx < config.MAX_EGGS);
         assert(self.states[idx] == .hatching);
         assert(self.pids[idx] == 0);
@@ -175,9 +190,8 @@ pub const EggTable = struct {
         );
         self.egg_dir_lens[idx] = @intCast(paths.egg_dir.len);
 
-        // If S3/R2 is configured, acquire conditional CAS lease and pull snapshot before boot.
         if (cfg.s3Enabled()) {
-            const rlease = try storage.acquireRemoteLease(
+            const lease_res = try storage.acquireRemoteLease(
                 io,
                 allocator,
                 cfg,
@@ -186,13 +200,18 @@ pub const EggTable = struct {
                 std.c.getpid(),
                 now_ms,
             );
-            self.epochs[idx] = rlease.epoch;
-            self.etag_lens[idx] = rlease.etag_len;
-            if (rlease.etag_len > 0) {
-                @memcpy(self.etags[idx][0..rlease.etag_len], rlease.etag[0..rlease.etag_len]);
-            }
-            if (try storage.pullSnapshot(io, allocator, cfg, app_spec.name, egg_id, paths.db_path)) {
-                self.s3_pulls_total += 1;
+            switch (lease_res) {
+                .owned_by_peer => |peer| return .{ .owned_by_peer = peer },
+                .acquired => |rlease| {
+                    self.epochs[idx] = rlease.epoch;
+                    self.etag_lens[idx] = rlease.etag_len;
+                    if (rlease.etag_len > 0) {
+                        @memcpy(self.etags[idx][0..rlease.etag_len], rlease.etag[0..rlease.etag_len]);
+                    }
+                    if (try storage.pullSnapshot(io, allocator, cfg, app_spec.name, egg_id, paths.db_path)) {
+                        self.s3_pulls_total += 1;
+                    }
+                },
             }
         }
 
@@ -308,6 +327,9 @@ pub const EggTable = struct {
         if (!cfg.s3Enabled()) {
             self.epochs[idx] = acquired.epoch;
         }
+
+        log.emit(cfg.node_id, "egg_hatch", app_spec.name, egg_id, "\"port\":{d},\"pid\":{d},\"epoch\":{d}", .{ port, pid, self.epochs[idx] });
+        return .spawned;
     }
 
     pub fn markWarm(self: *EggTable, idx: u16, now_ms: i64) void {
@@ -315,6 +337,7 @@ pub const EggTable = struct {
         assert(self.states[idx] == .hatching);
         self.states[idx] = .warm;
         self.last_active_ms[idx] = now_ms;
+        self.last_backup_ms[idx] = now_ms;
     }
 
     pub fn beginHibernate(self: *EggTable, idx: u16, now_ms: i64) void {
@@ -323,6 +346,7 @@ pub const EggTable = struct {
         assert(self.in_flight[idx] == 0);
         self.states[idx] = .hibernating;
         self.hibernate_started_ms[idx] = now_ms;
+        self.reload_pending[idx] = false;
     }
 
     pub fn killSlot(self: *const EggTable, idx: u16, sig: std.posix.SIG) void {
@@ -344,6 +368,8 @@ pub const EggTable = struct {
         self.last_active_ms[idx] = 0;
         self.hatch_started_ms[idx] = 0;
         self.hibernate_started_ms[idx] = 0;
+        self.last_backup_ms[idx] = 0;
+        self.reload_pending[idx] = false;
         self.epochs[idx] = 0;
         self.id_lens[idx] = 0;
         self.egg_dir_lens[idx] = 0;
@@ -368,6 +394,7 @@ pub const EggTable = struct {
             const slot_idx = self.findByPid(pid) orelse continue;
             const egg_dir = self.getEggDir(slot_idx);
             const app_i = self.app_idx[slot_idx];
+            const app_name = cfg.apps[app_i].name;
             const egg_id = self.getId(slot_idx);
 
             if (alarms) |al| {
@@ -382,11 +409,12 @@ pub const EggTable = struct {
             const clean_exit = std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0;
             if (self.states[slot_idx] == .hibernating and clean_exit) {
                 self.hibernations_total += 1;
+                log.emit(cfg.node_id, "egg_hibernate", app_name, egg_id, "\"epoch\":{d}", .{self.epochs[slot_idx]});
                 if (cfg.s3Enabled()) {
                     var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
                     if (std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir})) |db_path| {
-                        storage.pushSnapshot(io, allocator, cfg, cfg.apps[app_i].name, egg_id, db_path) catch |err| {
-                            std.debug.print("eggs: S3 push failed for '{s}': {s}\n", .{ egg_id, @errorName(err) });
+                        storage.pushSnapshot(io, allocator, cfg, app_name, egg_id, db_path) catch |err| {
+                            log.emit(cfg.node_id, "s3_push_error", app_name, egg_id, "\"err\":\"{s}\"", .{@errorName(err)});
                         };
                         self.s3_pushes_total += 1;
                     } else |_| {}
@@ -394,7 +422,7 @@ pub const EggTable = struct {
                         io,
                         allocator,
                         cfg,
-                        cfg.apps[app_i].name,
+                        app_name,
                         egg_id,
                         self.epochs[slot_idx],
                         self.getEtag(slot_idx),
@@ -403,6 +431,7 @@ pub const EggTable = struct {
                 }
             } else {
                 self.crashes_total += 1;
+                log.emit(cfg.node_id, "egg_crash", app_name, egg_id, "\"pid\":{d}", .{pid});
             }
             self.clearSlot(slot_idx);
         }

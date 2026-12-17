@@ -56,6 +56,16 @@ http.serve(serveOpts, async (url, method, body, headers) => {
     return new Response("ok", { status: 200 });
   }
 
+  if (url === "/__eggs/checkpoint" && method === "POST") {
+    try {
+      db.execNoArgs("PRAGMA wal_checkpoint(PASSIVE)");
+      return new Response("checkpoint_ok", { status: 200 });
+    } catch (err) {
+      console.error("egg_boot: checkpoint error:", err?.message ?? err);
+      return new Response("checkpoint_error", { status: 500 });
+    }
+  }
+
   if (url === "/__eggs/alarm" && method === "POST") {
     try {
       if (typeof mod.onAlarm === "function") {

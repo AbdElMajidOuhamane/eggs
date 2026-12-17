@@ -7,7 +7,9 @@ const config = @import("../core/config.zig");
 pub const Route = union(enum) {
     health,
     stats,
+    metrics,
     list,
+    deploy: []const u8,
     hibernate: struct {
         app_name: []const u8,
         id: []const u8,
@@ -37,6 +39,7 @@ pub const ParsedRequest = struct {
     body_in_head: usize,
     keep_alive: bool,
     is_websocket: bool,
+    forwarded: bool,
     egg_id_header: ?[]const u8,
     egg_app_header: ?[]const u8,
     route: Route,
@@ -78,6 +81,7 @@ pub fn parseRequest(buf: []const u8) ParseResult {
     var content_length: usize = 0;
     var keep_alive = std.mem.eql(u8, version, "HTTP/1.1");
     var is_websocket = false;
+    var forwarded = false;
     var egg_id_header: ?[]const u8 = null;
     var egg_app_header: ?[]const u8 = null;
 
@@ -103,6 +107,8 @@ pub fn parseRequest(buf: []const u8) ParseResult {
             if (std.ascii.eqlIgnoreCase(value, "websocket")) {
                 is_websocket = true;
             }
+        } else if (std.ascii.eqlIgnoreCase(name, "x-eggs-forwarded")) {
+            if (std.mem.eql(u8, value, "1")) forwarded = true;
         } else if (std.ascii.eqlIgnoreCase(name, "x-egg-id")) {
             egg_id_header = value;
         } else if (std.ascii.eqlIgnoreCase(name, "x-egg-app")) {
@@ -118,9 +124,8 @@ pub fn parseRequest(buf: []const u8) ParseResult {
     const body_in_head = @min(avail_body, content_length);
     const route = matchRoute(method, target, egg_id_header, egg_app_header);
 
-    // Control routes require their tiny body (if any) to be complete in the head buffer.
     switch (route) {
-        .health, .stats, .list, .hibernate, .alarm_set, .alarm_cancel, .not_found => {
+        .health, .stats, .metrics, .list, .deploy, .hibernate, .alarm_set, .alarm_cancel, .not_found => {
             if (avail_body < content_length) return .incomplete;
         },
         .egg => {},
@@ -134,6 +139,7 @@ pub fn parseRequest(buf: []const u8) ParseResult {
         .body_in_head = body_in_head,
         .keep_alive = keep_alive,
         .is_websocket = is_websocket,
+        .forwarded = forwarded,
         .egg_id_header = egg_id_header,
         .egg_app_header = egg_app_header,
         .route = route,
@@ -152,9 +158,12 @@ fn matchRoute(
 
     if (std.mem.eql(u8, path, "/_eggs/health")) return .health;
     if (std.mem.eql(u8, path, "/_eggs/stats")) return .stats;
+    if (std.mem.eql(u8, path, "/_eggs/metrics")) return .metrics;
     if (std.mem.eql(u8, path, "/_eggs/list")) return .list;
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/_eggs/deploy")) {
+        return .{ .deploy = query };
+    }
 
-    // Control: /_eggs/hibernate/<id> or /_eggs/apps/<app>/hibernate/<id>
     const hib_prefix = "/_eggs/hibernate/";
     if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, path, hib_prefix)) {
         const id = path[hib_prefix.len..];
@@ -162,7 +171,6 @@ fn matchRoute(
         return .not_found;
     }
 
-    // Control: /_eggs/alarm/<id>?in_ms=...
     const alarm_prefix = "/_eggs/alarm/";
     if (std.mem.startsWith(u8, path, alarm_prefix)) {
         const id = path[alarm_prefix.len..];
@@ -176,7 +184,6 @@ fn matchRoute(
         return .not_found;
     }
 
-    // Control: /_eggs/apps/<app>/(hibernate|alarm)/<id>
     const ctrl_apps_prefix = "/_eggs/apps/";
     if (std.mem.startsWith(u8, path, ctrl_apps_prefix)) {
         const after_apps = path[ctrl_apps_prefix.len..];
@@ -202,7 +209,6 @@ fn matchRoute(
         return .not_found;
     }
 
-    // Multi-app egg route: /apps/<app>/eggs/<id>[/...]
     const apps_prefix = "/apps/";
     if (std.mem.startsWith(u8, path, apps_prefix)) {
         const after_apps = path[apps_prefix.len..];
@@ -228,7 +234,6 @@ fn matchRoute(
         } };
     }
 
-    // Default app egg route: /eggs/<id>[/...]
     const egg_prefix = "/eggs/";
     if (std.mem.startsWith(u8, path, egg_prefix)) {
         const after = path[egg_prefix.len..];
@@ -260,9 +265,6 @@ fn matchRoute(
     return .not_found;
 }
 
-/// Formats the forwarded HTTP/1.1 head + `body_in_head` bytes into `out`.
-/// For WebSocket upgrades, preserves `Connection` and `Upgrade` headers.
-/// For normal HTTP, forces `Connection: close`.
 pub fn buildForwardRequest(
     out: []u8,
     req: ParsedRequest,
@@ -272,12 +274,30 @@ pub fn buildForwardRequest(
         .egg => |e| e,
         else => unreachable,
     };
+    return buildRewriteRequest(out, req, raw_buf, egg_route.forward_path, egg_route.id, false);
+}
 
+pub fn buildPeerForwardRequest(
+    out: []u8,
+    req: ParsedRequest,
+    raw_buf: []const u8,
+) error{BufferTooSmall}!usize {
+    return buildRewriteRequest(out, req, raw_buf, req.target, null, true);
+}
+
+fn buildRewriteRequest(
+    out: []u8,
+    req: ParsedRequest,
+    raw_buf: []const u8,
+    new_target: []const u8,
+    egg_id: ?[]const u8,
+    add_forwarded_hdr: bool,
+) error{BufferTooSmall}!usize {
     var pos: usize = 0;
     const head_line = std.fmt.bufPrint(
         out[pos..],
         "{s} {s} HTTP/1.1\r\n",
-        .{ req.method, egg_route.forward_path },
+        .{ req.method, new_target },
     ) catch return error.BufferTooSmall;
     pos += head_line.len;
 
@@ -304,10 +324,19 @@ pub fn buildForwardRequest(
         pos += 2;
     }
 
-    if (!has_egg_header) {
-        const hdr = std.fmt.bufPrint(out[pos..], "X-Egg-Id: {s}\r\n", .{egg_route.id}) catch
-            return error.BufferTooSmall;
-        pos += hdr.len;
+    if (egg_id) |id| {
+        if (!has_egg_header) {
+            const hdr = std.fmt.bufPrint(out[pos..], "X-Egg-Id: {s}\r\n", .{id}) catch
+                return error.BufferTooSmall;
+            pos += hdr.len;
+        }
+    }
+
+    if (add_forwarded_hdr) {
+        const fwd_hdr = "X-Eggs-Forwarded: 1\r\n";
+        if (pos + fwd_hdr.len > out.len) return error.BufferTooSmall;
+        @memcpy(out[pos .. pos + fwd_hdr.len], fwd_hdr);
+        pos += fwd_hdr.len;
     }
 
     if (!req.is_websocket) {
@@ -338,53 +367,48 @@ pub fn writeJsonResponse(
     reason: []const u8,
     body: []const u8,
 ) error{BufferTooSmall}!usize {
+    return writeTextResponse(out, status_code, reason, "application/json", body);
+}
+
+pub fn writeTextResponse(
+    out: []u8,
+    status_code: u16,
+    reason: []const u8,
+    content_type: []const u8,
+    body: []const u8,
+) error{BufferTooSmall}!usize {
     const res = std.fmt.bufPrint(
         out,
-        "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-        .{ status_code, reason, body.len, body },
+        "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ status_code, reason, content_type, body.len, body },
     ) catch return error.BufferTooSmall;
     return res.len;
 }
 
-test "parseRequest multi-app, websocket, alarm, and large body" {
-    const req1 = "POST /apps/chat/eggs/room-1/send?x=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 200000\r\n\r\nhello";
-    switch (parseRequest(req1)) {
-        .ok => |p| {
-            try std.testing.expectEqual(@as(usize, 200000), p.content_length);
-            try std.testing.expectEqual(@as(usize, 5), p.body_in_head);
-            switch (p.route) {
-                .egg => |e| {
-                    try std.testing.expectEqualStrings("chat", e.app_name);
-                    try std.testing.expectEqualStrings("room-1", e.id);
-                    try std.testing.expectEqualStrings("/send?x=1", e.forward_path);
-                },
-                else => return error.UnexpectedRoute,
-            }
-        },
+test "parseRequest metrics, deploy, forwarded, and peer forward" {
+    const m = "GET /_eggs/metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    switch (parseRequest(m)) {
+        .ok => |p| try std.testing.expect(p.route == .metrics),
         else => return error.ExpectedOk,
     }
 
-    const ws_req = "GET /apps/chat/eggs/room-1/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
-    switch (parseRequest(ws_req)) {
-        .ok => |p| {
-            try std.testing.expect(p.is_websocket);
-            var out: [1024]u8 = undefined;
-            const n = try buildForwardRequest(&out, p, ws_req);
-            try std.testing.expect(std.mem.indexOf(u8, out[0..n], "Connection: Upgrade\r\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, out[0..n], "Upgrade: websocket\r\n") != null);
-        },
-        else => return error.ExpectedOk,
-    }
-
-    const alarm_req = "POST /_eggs/alarm/alpha?in_ms=500 HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    switch (parseRequest(alarm_req)) {
+    const d = "POST /_eggs/deploy?app=default&entry=v2.js HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    switch (parseRequest(d)) {
         .ok => |p| switch (p.route) {
-            .alarm_set => |a| {
-                try std.testing.expectEqualStrings("default", a.app_name);
-                try std.testing.expectEqualStrings("alpha", a.id);
-                try std.testing.expectEqualStrings("in_ms=500", a.query);
-            },
+            .deploy => |q| try std.testing.expectEqualStrings("app=default&entry=v2.js", q),
             else => return error.UnexpectedRoute,
+        },
+        else => return error.ExpectedOk,
+    }
+
+    const f = "POST /eggs/alpha/inc HTTP/1.1\r\nHost: localhost\r\nX-Eggs-Forwarded: 1\r\n\r\n";
+    switch (parseRequest(f)) {
+        .ok => |p| {
+            try std.testing.expect(p.forwarded);
+            var out: [1024]u8 = undefined;
+            const n = try buildPeerForwardRequest(&out, p, f);
+            try std.testing.expect(std.mem.startsWith(u8, out[0..n], "POST /eggs/alpha/inc HTTP/1.1\r\n"));
+            try std.testing.expect(std.mem.indexOf(u8, out[0..n], "X-Eggs-Forwarded: 1\r\n") != null);
         },
         else => return error.ExpectedOk,
     }

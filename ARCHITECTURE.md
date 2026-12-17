@@ -126,6 +126,7 @@ eggs/
     ├── unit_tests.zig        # Unit test root
     ├── core/
     │   ├── config.zig        # Compile-time caps, multi-app & S3 CLI parser
+    │   ├── log.zig           # Zero-alloc structured JSONL event logger
     │   ├── pool.zig          # TigerStyle StaticSlotPool(N)
     │   └── xev.zig           # libxev backend selector (io_uring/epoll/kqueue)
     ├── net/

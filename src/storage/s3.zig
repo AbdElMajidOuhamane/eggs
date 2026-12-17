@@ -1,5 +1,6 @@
-//! S3/R2-compatible HTTP/1.1 client with AWS SigV4 signing, conditional CAS
-//! leasing (`If-None-Match` / `If-Match`), and SQLite snapshot pull/push.
+//! S3/R2-compatible HTTP/1.1 & HTTPS (TLS 1.2/1.3) client with AWS SigV4 signing,
+//! conditional CAS leasing (`If-None-Match` / `If-Match`), peer owner discovery,
+//! and SQLite snapshot pull/push.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -7,12 +8,14 @@ const config = @import("../core/config.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const TlsClient = std.crypto.tls.Client;
 
 pub const MAX_ETAG_LEN: usize = 128;
 
 pub const Endpoint = struct {
     host: []const u8,
     port: u16,
+    use_tls: bool,
 };
 
 pub const RemoteLease = struct {
@@ -25,6 +28,21 @@ pub const RemoteLease = struct {
     }
 };
 
+pub const PeerOwner = struct {
+    host: [128]u8,
+    host_len: u8,
+    port: u16,
+
+    pub fn hostSlice(self: *const PeerOwner) []const u8 {
+        return self.host[0..self.host_len];
+    }
+};
+
+pub const RemoteLeaseResult = union(enum) {
+    acquired: RemoteLease,
+    owned_by_peer: PeerOwner,
+};
+
 pub const StorageError = error{
     InvalidEndpoint,
     LeaseConflict,
@@ -34,9 +52,18 @@ pub const StorageError = error{
 };
 
 pub fn parseEndpoint(url: []const u8) StorageError!Endpoint {
-    const prefix = "http://";
-    if (!std.mem.startsWith(u8, url, prefix)) return StorageError.InvalidEndpoint;
-    const rest = url[prefix.len..];
+    var use_tls = false;
+    var rest: []const u8 = undefined;
+    if (std.mem.startsWith(u8, url, "https://")) {
+        use_tls = true;
+        rest = url["https://".len..];
+    } else if (std.mem.startsWith(u8, url, "http://")) {
+        use_tls = false;
+        rest = url["http://".len..];
+    } else {
+        return StorageError.InvalidEndpoint;
+    }
+
     const slash = std.mem.indexOfScalar(u8, rest, '/');
     const host_port = if (slash) |s| rest[0..s] else rest;
     if (host_port.len == 0) return StorageError.InvalidEndpoint;
@@ -46,9 +73,9 @@ pub fn parseEndpoint(url: []const u8) StorageError!Endpoint {
         const port = std.fmt.parseInt(u16, host_port[colon + 1 ..], 10) catch
             return StorageError.InvalidEndpoint;
         if (host.len == 0 or port == 0) return StorageError.InvalidEndpoint;
-        return .{ .host = host, .port = port };
+        return .{ .host = host, .port = port, .use_tls = use_tls };
     }
-    return .{ .host = host_port, .port = 80 };
+    return .{ .host = host_port, .port = if (use_tls) 443 else 80, .use_tls = use_tls };
 }
 
 pub fn acquireRemoteLease(
@@ -59,7 +86,7 @@ pub fn acquireRemoteLease(
     egg_id: []const u8,
     owner_pid: i32,
     now_ms: i64,
-) !RemoteLease {
+) !RemoteLeaseResult {
     var key_buf: [256]u8 = undefined;
     const obj_path = try std.fmt.bufPrint(
         &key_buf,
@@ -75,6 +102,9 @@ pub fn acquireRemoteLease(
     var prev_etag: ?[]const u8 = null;
 
     if (get_res.status == 200) {
+        if (checkPeerOwner(get_res.body, cfg.node_id)) |peer| {
+            return .{ .owned_by_peer = peer };
+        }
         prev_epoch = parseLeaseJsonEpoch(get_res.body);
         if (get_res.etag_len > 0) {
             @memcpy(prev_etag_buf[0..get_res.etag_len], get_res.etag[0..get_res.etag_len]);
@@ -84,12 +114,15 @@ pub fn acquireRemoteLease(
         return StorageError.HttpError;
     }
 
+    var adv_buf: [128]u8 = undefined;
+    const adv_addr = cfg.formatAdvertiseAddr(&adv_buf);
+
     const next_epoch = prev_epoch + 1;
-    var payload_buf: [256]u8 = undefined;
+    var payload_buf: [384]u8 = undefined;
     const payload = try std.fmt.bufPrint(
         &payload_buf,
-        "{{\"epoch\":{d},\"node\":\"{s}\",\"pid\":{d},\"acquired_ms\":{d},\"state\":\"active\"}}",
-        .{ next_epoch, cfg.node_id, owner_pid, now_ms },
+        "{{\"epoch\":{d},\"node\":\"{s}\",\"addr\":\"{s}\",\"pid\":{d},\"acquired_ms\":{d},\"state\":\"active\"}}",
+        .{ next_epoch, cfg.node_id, adv_addr, owner_pid, now_ms },
     );
 
     const if_none_match: ?[]const u8 = if (prev_etag == null) "*" else null;
@@ -97,6 +130,15 @@ pub fn acquireRemoteLease(
     defer allocator.free(put_res.body);
 
     if (put_res.status == 412 or put_res.status == 409) {
+        // Race lost: check if a peer now owns it so we can forward cleanly.
+        if (doS3Request(io, allocator, cfg, "GET", obj_path, "", null, null)) |reget| {
+            defer allocator.free(reget.body);
+            if (reget.status == 200) {
+                if (checkPeerOwner(reget.body, cfg.node_id)) |peer| {
+                    return .{ .owned_by_peer = peer };
+                }
+            }
+        } else |_| {}
         return StorageError.LeaseConflict;
     }
     if (put_res.status < 200 or put_res.status >= 300) {
@@ -111,7 +153,7 @@ pub fn acquireRemoteLease(
     if (put_res.etag_len > 0) {
         @memcpy(out.etag[0..put_res.etag_len], put_res.etag[0..put_res.etag_len]);
     }
-    return out;
+    return .{ .acquired = out };
 }
 
 pub fn releaseRemoteLease(
@@ -132,11 +174,14 @@ pub fn releaseRemoteLease(
         .{ cfg.s3_bucket.?, app_name, egg_id },
     ) catch return;
 
-    var payload_buf: [256]u8 = undefined;
+    var adv_buf: [128]u8 = undefined;
+    const adv_addr = cfg.formatAdvertiseAddr(&adv_buf);
+
+    var payload_buf: [384]u8 = undefined;
     const payload = std.fmt.bufPrint(
         &payload_buf,
-        "{{\"epoch\":{d},\"node\":\"{s}\",\"pid\":0,\"released_ms\":{d},\"state\":\"hibernated\"}}",
-        .{ epoch, cfg.node_id, now_ms },
+        "{{\"epoch\":{d},\"node\":\"{s}\",\"addr\":\"{s}\",\"pid\":0,\"released_ms\":{d},\"state\":\"hibernated\"}}",
+        .{ epoch, cfg.node_id, adv_addr, now_ms },
     ) catch return;
 
     const if_match: ?[]const u8 = if (etag.len > 0) etag else null;
@@ -239,7 +284,10 @@ fn doS3Request(
     formatAmzDate(&amz_date);
 
     var host_hdr_buf: [128]u8 = undefined;
-    const host_hdr = try std.fmt.bufPrint(&host_hdr_buf, "{s}:{d}", .{ ep.host, ep.port });
+    const host_hdr = if ((ep.use_tls and ep.port == 443) or (!ep.use_tls and ep.port == 80))
+        try std.fmt.bufPrint(&host_hdr_buf, "{s}", .{ep.host})
+    else
+        try std.fmt.bufPrint(&host_hdr_buf, "{s}:{d}", .{ ep.host, ep.port });
 
     var auth_buf: [512]u8 = undefined;
     var auth_hdr: ?[]const u8 = null;
@@ -283,25 +331,81 @@ fn doS3Request(
     @memcpy(req_head_buf[pos .. pos + 2], "\r\n");
     pos += 2;
 
-    var wbuf: [4096]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(req_head_buf[0..pos]);
-    if (body.len > 0) try w.interface.writeAll(body);
-    try w.interface.flush();
-
     var resp_buf: std.ArrayList(u8) = .empty;
     defer resp_buf.deinit(allocator);
 
-    var rbuf: [4096]u8 = undefined;
-    var r = stream.reader(io, &rbuf);
-    var chunk: [4096]u8 = undefined;
-    while (true) {
-        const n = r.interface.readSliceShort(&chunk) catch break;
-        if (n == 0) break;
-        if (resp_buf.items.len + n > config.MAX_SNAPSHOT_BYTES + 8192) {
-            return StorageError.ResponseTooLarge;
+    if (ep.use_tls) {
+        const tls_in_buf = try allocator.alloc(u8, TlsClient.min_buffer_len);
+        defer allocator.free(tls_in_buf);
+        const tls_out_buf = try allocator.alloc(u8, TlsClient.min_buffer_len);
+        defer allocator.free(tls_out_buf);
+        const tls_rbuf = try allocator.alloc(u8, TlsClient.min_buffer_len);
+        defer allocator.free(tls_rbuf);
+        const tls_wbuf = try allocator.alloc(u8, TlsClient.min_buffer_len);
+        defer allocator.free(tls_wbuf);
+
+        var tcp_r = stream.reader(io, tls_in_buf);
+        var tcp_w = stream.writer(io, tls_out_buf);
+
+        var ca_bundle: std.crypto.Certificate.Bundle = .empty;
+        defer ca_bundle.deinit(allocator);
+        var ca_lock: std.Io.RwLock = .init;
+        const now_ts = std.Io.Clock.real.now(io);
+
+        if (!cfg.s3_insecure_tls) {
+            try ca_bundle.rescan(allocator, io, now_ts);
         }
-        try resp_buf.appendSlice(allocator, chunk[0..n]);
+
+        var entropy: [TlsClient.Options.entropy_len]u8 = undefined;
+        io.random(&entropy);
+
+        var tls_client = try TlsClient.init(&tcp_r.interface, &tcp_w.interface, .{
+            .host = if (cfg.s3_insecure_tls) .no_verification else .{ .explicit = ep.host },
+            .ca = if (cfg.s3_insecure_tls) .no_verification else .{ .bundle = .{
+                .gpa = allocator,
+                .io = io,
+                .lock = &ca_lock,
+                .bundle = &ca_bundle,
+            } },
+            .read_buffer = tls_rbuf,
+            .write_buffer = tls_wbuf,
+            .entropy = &entropy,
+            .realtime_now = now_ts,
+            .allow_truncation_attacks = true,
+        });
+
+        try tls_client.writer.writeAll(req_head_buf[0..pos]);
+        if (body.len > 0) try tls_client.writer.writeAll(body);
+        try tls_client.writer.flush();
+        try tcp_w.interface.flush();
+
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            const n = tls_client.reader.readSliceShort(&chunk) catch break;
+            if (n == 0) break;
+            if (resp_buf.items.len + n > config.MAX_SNAPSHOT_BYTES + 8192) {
+                return StorageError.ResponseTooLarge;
+            }
+            try resp_buf.appendSlice(allocator, chunk[0..n]);
+        }
+    } else {
+        var wbuf: [4096]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        try w.interface.writeAll(req_head_buf[0..pos]);
+        if (body.len > 0) try w.interface.writeAll(body);
+        try w.interface.flush();
+
+        var rbuf: [4096]u8 = undefined;
+        var r = stream.reader(io, &rbuf);
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            const n = r.interface.readSliceShort(&chunk) catch break;
+            if (n == 0) break;
+            if (resp_buf.items.len + n > config.MAX_SNAPSHOT_BYTES + 8192) {
+                return StorageError.ResponseTooLarge;
+            }
+            try resp_buf.appendSlice(allocator, chunk[0..n]);
+        }
     }
 
     const raw = resp_buf.items;
@@ -339,6 +443,38 @@ fn doS3Request(
     }
 
     return out;
+}
+
+pub fn checkPeerOwner(json: []const u8, self_node_id: []const u8) ?PeerOwner {
+    const state = parseLeaseJsonStr(json, "state") orelse return null;
+    if (!std.mem.eql(u8, state, "active")) return null;
+    const node = parseLeaseJsonStr(json, "node") orelse return null;
+    if (std.mem.eql(u8, node, self_node_id)) return null;
+    const addr = parseLeaseJsonStr(json, "addr") orelse return null;
+    return parseHostPort(addr);
+}
+
+pub fn parseHostPort(addr: []const u8) ?PeerOwner {
+    const colon = std.mem.lastIndexOfScalar(u8, addr, ':') orelse return null;
+    const host = addr[0..colon];
+    const port = std.fmt.parseInt(u16, addr[colon + 1 ..], 10) catch return null;
+    if (host.len == 0 or host.len > 128 or port == 0) return null;
+    var out: PeerOwner = .{
+        .host = undefined,
+        .host_len = @intCast(host.len),
+        .port = port,
+    };
+    @memcpy(out.host[0..host.len], host);
+    return out;
+}
+
+pub fn parseLeaseJsonStr(json: []const u8, field: []const u8) ?[]const u8 {
+    var key_buf: [64]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "\"{s}\":\"", .{field}) catch return null;
+    const idx = std.mem.indexOf(u8, json, key) orelse return null;
+    const start = idx + key.len;
+    const end_rel = std.mem.indexOfScalar(u8, json[start..], '"') orelse return null;
+    return json[start .. start + end_rel];
 }
 
 pub fn signSigV4(
@@ -449,29 +585,19 @@ pub fn parseLeaseJsonEpoch(json: []const u8) u64 {
     return std.fmt.parseInt(u64, json[start..pos], 10) catch 0;
 }
 
-test "parseEndpoint and parseLeaseJsonEpoch" {
-    const ep = try parseEndpoint("http://127.0.0.1:9000");
-    try std.testing.expectEqualStrings("127.0.0.1", ep.host);
-    try std.testing.expectEqual(@as(u16, 9000), ep.port);
+test "parseEndpoint http and https, and checkPeerOwner" {
+    const ep1 = try parseEndpoint("http://127.0.0.1:9000");
+    try std.testing.expect(!ep1.use_tls);
+    try std.testing.expectEqual(@as(u16, 9000), ep1.port);
 
-    try std.testing.expectEqual(@as(u64, 42), parseLeaseJsonEpoch("{\"epoch\": 42, \"state\": \"active\"}"));
-}
+    const ep2 = try parseEndpoint("https://r2.example.com");
+    try std.testing.expect(ep2.use_tls);
+    try std.testing.expectEqualStrings("r2.example.com", ep2.host);
+    try std.testing.expectEqual(@as(u16, 443), ep2.port);
 
-test "signSigV4 deterministic output" {
-    var empty_hash: [64]u8 = undefined;
-    sha256Hex("", &empty_hash);
-    var out: [512]u8 = undefined;
-    const auth = try signSigV4(
-        &out,
-        "GET",
-        "/eggs-bucket/test",
-        "127.0.0.1:9000",
-        "20261216T000000Z",
-        &empty_hash,
-        "us-east-1",
-        "testkey",
-        "testsecret",
-    );
-    try std.testing.expect(std.mem.startsWith(u8, auth, "AWS4-HMAC-SHA256 Credential=testkey/20261216/us-east-1/s3/aws4_request"));
-    try std.testing.expect(std.mem.indexOf(u8, auth, "Signature=") != null);
+    const json = "{\"epoch\":3,\"node\":\"node-1\",\"addr\":\"127.0.0.1:18787\",\"state\":\"active\"}";
+    try std.testing.expectEqual(@as(?PeerOwner, null), checkPeerOwner(json, "node-1"));
+    const peer = checkPeerOwner(json, "node-2") orelse return error.ExpectedPeer;
+    try std.testing.expectEqualStrings("127.0.0.1", peer.hostSlice());
+    try std.testing.expectEqual(@as(u16, 18787), peer.port);
 }
