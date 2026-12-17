@@ -4,7 +4,16 @@ A TigerStyle Zig + `libxev` stateful-cell daemon (`celld` architecture) built fo
 
 Instead of V8 isolates, `eggs` isolates each stateful Egg in its own **Fairyfly OS process** with deny-by-default permissions, resource caps, Linux Landlock/seccomp (`--simple-sandbox`), `FF_WATCH_PARENT` orphan cleanup, per-egg SQLite persistence, zero-allocation HTTP streaming, WebSocket tunneling, durable alarms, multi-app routing, and optional S3/R2 snapshot sync.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design.
+## Documentation
+
+| Guide | Description |
+|---|---|
+| [Documentation Index](docs/index.md) | Overview and how `eggs` works |
+| [Getting Started](docs/getting-started.md) | Build, run examples, test HTTP/WebSockets/hibernation |
+| [Writing Eggs](docs/writing-eggs.md) | `fetch`, `websocket`, `onAlarm`, `onHibernate`, `ctx.db` |
+| [API & CLI Reference](docs/api-reference.md) | Routing, `/_eggs/*` endpoints, status codes, CLI flags |
+| [Deployment & S3 Sync](docs/deployment-and-s3.md) | Caddy/Nginx, Linux sandbox, S3/R2 conditional leases |
+| [Architecture](ARCHITECTURE.md) | Internal Zig + `libxev` + TigerStyle design |
 
 ## Prerequisites
 
