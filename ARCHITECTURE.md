@@ -1,24 +1,24 @@
-# `eggs` Architecture — Fairyfly `celld` Edition
+# `eggs` Architecture
 
-`eggs` is a single-binary, TigerStyle Zig + `libxev` stateful-cell daemon built specifically for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime. It implements the `celld` (bucket-backed / SQLite-backed Durable Object) architecture while replacing V8 isolates with **Fairyfly's native process-level isolation model**, requiring **zero changes** to the Fairyfly runtime.
+`eggs` is a single-binary Zig + `libxev` stateful actor daemon built specifically for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime, using Fairyfly's native process-level isolation model with zero changes to the runtime.
 
 ---
 
-## 1. `celld` vs. `eggs`
+## 1. Core Capabilities
 
-| Dimension | `celld` (Deno / Cloudflare) | `eggs` (Fairyfly) |
-|---|---|---|
-| **Language / Event Loop** | Rust + Tokio | **Zig 0.17.1 + `libxev`** (`io_uring` / `epoll` on Linux, `kqueue` on macOS) |
-| **Unit of Compute** | Cell (Durable Object) | **Egg** (Stateful Actor) |
-| **Isolation Boundary** | V8 Isolate (~4 MB RAM) | **Isolated `ff` OS Process** (QuickJS-ng, ~5 MB RSS, ~10 ms cold start) |
-| **Capability Security** | V8 isolate sandbox | **Fairyfly deny-by-default CLI permissions** + resource budgets + Linux Landlock/seccomp (`--simple-sandbox`) |
-| **Orphan Prevention** | In-process handle | **`FF_WATCH_PARENT=<eggs_pid>`** (500 ms kernel watchdog inside `ff`) |
-| **Per-Cell Storage** | Private SQLite database | **Private SQLite database** (`egg.db`, WAL mode) |
-| **Coordination / Fencing** | S3 conditional writes + epoch | **Monotonic Epoch Lease** (local `lease.txt` or S3/R2 `If-None-Match` / `If-Match` CAS) |
-| **Snapshot Sync** | S3 + LTX replication | **S3/R2 HTTP/1.1 + AWS SigV4** (`pullSnapshot` pre-hatch, `pushSnapshot` post-hibernate) |
-| **Streaming & WebSockets** | Hyper + Tokio | **Zero-alloc chunked streaming** (up to 4 MB req / unbounded resp) + **bidirectional WebSocket tunnel** |
-| **Scheduled Wake-Ups** | Durable Object Alarms | **SoA `AlarmTable`** + `ctx.setAlarm(ms)` / `onAlarm(ctx)` |
-| **Multi-App** | Bundle router | **`--app <name>=<path>`** (up to `MAX_APPS = 16`) + `/apps/<app>/eggs/<id>/...` |
+| Layer | `eggs` Implementation |
+|---|---|
+| **Language / Event Loop** | **Zig 0.17.1 + `libxev`** (`io_uring` / `epoll` on Linux, `kqueue` on macOS) |
+| **Unit of Compute** | **Egg** (Stateful Actor) |
+| **Isolation Boundary** | **Isolated `ff` OS Process** (QuickJS-ng, ~5 MB RSS, ~10 ms cold start) |
+| **Capability Security** | **Fairyfly deny-by-default CLI permissions** + resource budgets + Linux Landlock/seccomp (`--simple-sandbox`) |
+| **Orphan Prevention** | **`FF_WATCH_PARENT=<eggs_pid>`** (500 ms kernel watchdog inside `ff`) |
+| **Per-Egg Storage** | **Private SQLite database** (`egg.db`, WAL mode) |
+| **Coordination / Fencing** | **Monotonic Epoch Lease** (local `lease.txt` or S3/R2 `If-None-Match` / `If-Match` CAS) |
+| **Snapshot Sync** | **S3/R2 HTTP/1.1 & HTTPS + AWS SigV4** (`pullSnapshot` pre-hatch, `pushSnapshot` post-hibernate, periodic WAL backup) |
+| **Streaming & WebSockets** | **Zero-alloc chunked streaming** (up to 4 MB req / unbounded resp) + **bidirectional WebSocket tunnel** |
+| **Scheduled Wake-Ups** | **SoA `AlarmTable`** + `ctx.setAlarm(ms)` / `onAlarm(ctx)` |
+| **Multi-App** | **`--app <name>=<path>`** (up to `MAX_APPS = 16`) + `/apps/<app>/eggs/<id>/...` |
 
 ---
 
@@ -40,7 +40,7 @@ Instead of embedding V8 and multiplexing isolates in one heap, `eggs` spawns one
 
 ---
 
-## 3. TigerStyle + Data-Oriented Design
+## 3. Data-Oriented Design & Memory Discipline
 
 1. **Fixed-Capacity Preallocated Pools (`src/pool.zig`)**
    - `StaticSlotPool(N)` maintains an `O(1)` free-index stack and a `[N / 64]u64` bitset with paired invariants (`free_len + in_use_count == N`, no double-free, no OOB).
@@ -127,7 +127,7 @@ eggs/
     ├── core/
     │   ├── config.zig        # Compile-time caps, multi-app & S3 CLI parser
     │   ├── log.zig           # Zero-alloc structured JSONL event logger
-    │   ├── pool.zig          # TigerStyle StaticSlotPool(N)
+    │   ├── pool.zig          # Fixed-capacity StaticSlotPool(N)
     │   └── xev.zig           # libxev backend selector (io_uring/epoll/kqueue)
     ├── net/
     │   ├── http.zig          # Zero-alloc HTTP/1.1 parser, multi-app router, WS detector
