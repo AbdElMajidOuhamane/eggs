@@ -2,8 +2,10 @@
 
 ## Prerequisites
 
-- **Zig 0.17.1** (`zig version` -> `0.17.1`)
+- **Zig 0.17.1** (`zig version` → `0.17.1`, matching `build.zig.zon`)
 - **Fairyfly (`ff`)** installed on your `PATH` (or pass `--ff-bin /path/to/ff`)
+
+The default paths `runtime/egg_boot.js` and `examples/counter.js` are resolved relative to the daemon's current working directory, so run the commands below from the repository root unless you pass absolute/relative paths explicitly.
 
 ## Build & Test
 
@@ -17,9 +19,14 @@ zig build
 # Build optimized release binary
 zig build -Doptimize=ReleaseFast
 
-# Linux only: select epoll instead of io_uring (e.g. restricted Docker seccomp)
+# Linux only: build with epoll instead of io_uring
 zig build -Doptimize=ReleaseFast -Dio_uring=false
+
+# Run through the build-defined run step (passthrough args go after --)
+zig build run -- --entry examples/counter.js --port 8787 --idle-ms 5000
 ```
+
+On Linux, `eggs` defaults to the `io_uring` backend. If `io_uring` is unavailable at runtime, `Server.create` prints `eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll` and exits with an error; there is no automatic fallback. On macOS, the vendored `libxev` native backend (kqueue) is used. `-Dio_uring=false` only affects the `eggs` binary build, not `ff`.
 
 ## 1. Run Your First Egg (`counter.js`)
 
@@ -32,7 +39,7 @@ Start `eggs` with a 5-second idle hibernation timeout:
 In another terminal, test hatching, isolation, and hibernation:
 
 ```sh
-# 1. Check daemon health
+# 1. Check daemon health (public even with --admin-token)
 curl -s http://127.0.0.1:8787/_eggs/health
 # {"ok":true}
 
@@ -47,37 +54,72 @@ curl -s -X POST http://127.0.0.1:8787/eggs/alpha/inc
 curl -s -X POST http://127.0.0.1:8787/eggs/beta/inc
 # {"id":"beta","count":1}
 
-# 4. Inspect active Eggs and daemon stats
+# 4. Inspect active Eggs and daemon stats / metrics
 curl -s http://127.0.0.1:8787/_eggs/list
 curl -s http://127.0.0.1:8787/_eggs/stats
+curl -s http://127.0.0.1:8787/_eggs/metrics
 
 # 5. Manually hibernate "alpha" (or wait 5s for automatic idle hibernation)
 curl -s -X POST http://127.0.0.1:8787/_eggs/hibernate/alpha
 # {"ok":true,"app":"default","id":"alpha","state":"hibernating"}
 
-# 6. Re-hatch "alpha" — SQLite state survived hibernation
+# 6. Wait for the old process to exit and the 100ms sweep to reap its slot,
+#    then re-hatch "alpha" — SQLite state survived hibernation.
+sleep 0.2
 curl -s http://127.0.0.1:8787/eggs/alpha/count
 # {"id":"alpha","count":2}
 ```
 
+Requests that arrive while an Egg is briefly in state `hibernating` receive `503 {"error":"egg is hibernating, retry shortly"}`. Once the process exits and the next 100 ms sweep clears the slot, the next request hatches a fresh process.
+
+To protect control routes, add `--admin-token <secret>` and send `Authorization: Bearer <secret>` on `/_eggs/*` routes other than health. Egg routes themselves are not protected by `--admin-token`.
+
 ## 2. Inspect Local State on Disk
 
-Look inside `.eggs-data/`:
+Default app Eggs live under `<data_dir>/eggs/<id>/`; named app Eggs live under `<data_dir>/apps/<app>/eggs/<id>/`. With the default `--data-dir .eggs-data`:
 
 ```text
 .eggs-data/
-└── eggs/
-    ├── alpha/
-    │   ├── egg.db        # alpha's private SQLite database
-    │   └── lease.txt     # monotonic epoch + PID + state=active|hibernated
-    └── beta/
-        ├── egg.db
-        └── lease.txt
+├── eggs/
+│   ├── alpha/
+│   │   ├── egg.db        # alpha's private SQLite database
+│   │   ├── lease.txt     # local monotonic epoch lease
+│   │   └── alarm.txt     # only if an alarm is pending
+│   └── beta/
+│       ├── egg.db
+│       └── lease.txt
+└── apps/
+    └── chat/
+        └── eggs/
+            └── room-1/
+                ├── egg.db
+                ├── lease.txt
+                └── alarm.txt
 ```
+
+`lease.txt` is written atomically via temp file + rename:
+
+```text
+epoch=1
+pid=12345
+acquired_ms=123456789
+state=active
+```
+
+After the process exits and is reaped, the local lease is marked released:
+
+```text
+epoch=1
+pid=0
+released_ms=123456999
+state=hibernated
+```
+
+With S3 sync enabled, an active `lease.json` and `egg.db` snapshot also exist remotely under `/<bucket>/eggs/<app>/<id>/` (the app segment is literally `default` for the default app). See [Deployment & S3 Sync](deployment-and-s3.md).
 
 ## 3. Run Multi-App Mode (HTTP + WebSockets + Alarms)
 
-You can mount up to 16 distinct app bundles on one `eggs` daemon using `--app <name>=<path>`:
+`eggs` supports up to `MAX_APPS = 16` total apps including the default app, so you can pass at most 15 additional `--app <name>=<path>` flags. The name `default` is already taken and cannot be registered again.
 
 ```sh
 ./zig-out/bin/eggs \
@@ -90,13 +132,20 @@ You can mount up to 16 distinct app bundles on one `eggs` daemon using `--app <n
 Test the `chat` app:
 
 ```sh
-# Schedule an alarm on room-1 (fires in 500ms)
+# Schedule an alarm on room-1 (fires in 500ms; daemon checks every 100ms)
 curl -s -X POST -H "Content-Type: application/json" -d '{"in_ms":500}' \
   http://127.0.0.1:8787/apps/chat/eggs/room-1/schedule
 
-# Wait 600ms and read history (alarms_run will be 1)
-sleep 0.6
+# Wait past in_ms plus sweep timing, then read history (alarms_run will be 1)
+sleep 1
 curl -s http://127.0.0.1:8787/apps/chat/eggs/room-1/history
+```
+
+You can also schedule/cancel alarms through the control API (protected when `--admin-token` is set):
+
+```sh
+curl -s -X POST "http://127.0.0.1:8787/_eggs/apps/chat/alarm/room-1?in_ms=500"
+curl -s -X DELETE "http://127.0.0.1:8787/_eggs/apps/chat/alarm/room-1"
 ```
 
 Connect to the WebSocket room using Fairyfly:
@@ -109,4 +158,4 @@ ws.onmessage = (e) => { console.log(e.data); ws.close(); };
 ' --allow-net=127.0.0.1:8787
 ```
 
-Next: [Writing Eggs](writing-eggs.md).
+Next: [Writing Eggs](writing-eggs.md) or the full [API & CLI Reference](api-reference.md).
