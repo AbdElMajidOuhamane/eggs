@@ -1,11 +1,13 @@
 //! Single-threaded libxev event loop, zero-allocation streaming HTTP/1.1 proxy,
-//! WebSocket bidirectional tunneling, durable alarms, and 100ms lifecycle sweep.
+//! WebSocket bidirectional tunneling, durable alarms, periodic S3 WAL backup,
+//! cross-node forwarding, Prometheus metrics, and rolling deploy.
 
 const std = @import("std");
 const xev = @import("xev");
 const assert = std.debug.assert;
 const config = @import("../core/config.zig");
 const pool_mod = @import("../core/pool.zig");
+const log = @import("../core/log.zig");
 const http = @import("http.zig");
 const egg_table = @import("../lifecycle/egg_table.zig");
 const alarm_mod = @import("../lifecycle/alarm.zig");
@@ -51,6 +53,7 @@ pub const Conn = struct {
     upstream_eof: bool = false,
     sent_any_resp: bool = false,
     is_direct_response: bool = false,
+    keep_alive_count: u16 = 0,
     comp: xev.Completion = .{},
     up_comp: xev.Completion = .{},
     close_client_comp: xev.Completion = .{},
@@ -78,7 +81,13 @@ pub const Server = struct {
     conn_states: [config.MAX_CONNS]ConnState = @splat(.free),
     conns: [config.MAX_CONNS]Conn = undefined,
 
+    // Fixed storage for dynamically deployed app names & entry paths (zero leaks).
+    deployed_names: [config.MAX_APPS][config.MAX_APP_NAME_LEN]u8 = undefined,
+    deployed_entries: [config.MAX_APPS][config.MAX_PATH_BYTES]u8 = undefined,
+
     requests_total: u64 = 0,
+    peer_forwards_total: u64 = 0,
+    deploys_total: u64 = 0,
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -94,6 +103,8 @@ pub const Server = struct {
         self.cfg = cfg;
         self.stop_flag = stop_flag;
         self.requests_total = 0;
+        self.peer_forwards_total = 0;
+        self.deploys_total = 0;
 
         self.eggs.init();
         self.alarms.init();
@@ -173,6 +184,7 @@ pub const Server = struct {
         conn.upstream_eof = false;
         conn.sent_any_resp = false;
         conn.is_direct_response = false;
+        conn.keep_alive_count = 0;
         self.conn_states[idx] = .reading_client;
 
         conn.client_tcp.read(
@@ -246,14 +258,35 @@ pub const Server = struct {
         }
     }
 
+    fn routeRequiresAuth(route: http.Route) bool {
+        return switch (route) {
+            .stats, .metrics, .list, .deploy, .hibernate, .alarm_set, .alarm_cancel => true,
+            .health, .egg, .not_found => false,
+        };
+    }
+
+    fn isAuthorized(self: *const Server, req: http.ParsedRequest) bool {
+        const expected = self.cfg.admin_token orelse return true;
+        assert(expected.len > 0 and expected.len <= config.MAX_ADMIN_TOKEN_LEN);
+        const provided = req.auth_bearer orelse return false;
+        if (provided.len != expected.len) return false;
+        var diff: u8 = 0;
+        for (provided, expected) |a, b| diff |= a ^ b;
+        return diff == 0;
+    }
+
     fn dispatchRequest(self: *Server, conn: *Conn) void {
+        if (routeRequiresAuth(conn.parsed.route) and !self.isAuthorized(conn.parsed)) {
+            self.sendErrorResponse(conn, 401, "Unauthorized", "unauthorized");
+            return;
+        }
         switch (conn.parsed.route) {
             .health => self.sendJson(conn, 200, "OK", "{\"ok\":true}"),
             .stats => {
-                var body_buf: [512]u8 = undefined;
+                var body_buf: [768]u8 = undefined;
                 const body = std.fmt.bufPrint(
                     &body_buf,
-                    "{{\"active_eggs\":{d},\"max_eggs\":{d},\"active_conns\":{d},\"active_alarms\":{d},\"requests_total\":{d},\"spawns_total\":{d},\"hibernations_total\":{d},\"crashes_total\":{d},\"alarms_fired_total\":{d},\"s3_pulls_total\":{d},\"s3_pushes_total\":{d}}}",
+                    "{{\"active_eggs\":{d},\"max_eggs\":{d},\"active_conns\":{d},\"active_alarms\":{d},\"requests_total\":{d},\"spawns_total\":{d},\"hibernations_total\":{d},\"crashes_total\":{d},\"alarms_fired_total\":{d},\"s3_pulls_total\":{d},\"s3_pushes_total\":{d},\"s3_backups_total\":{d},\"peer_forwards_total\":{d},\"deploys_total\":{d}}}",
                     .{
                         self.eggs.pool.activeCount(),
                         config.MAX_EGGS,
@@ -266,6 +299,9 @@ pub const Server = struct {
                         self.alarms.fired_total,
                         self.eggs.s3_pulls_total,
                         self.eggs.s3_pushes_total,
+                        self.eggs.s3_backups_total,
+                        self.peer_forwards_total,
+                        self.deploys_total,
                     },
                 ) catch {
                     self.sendErrorResponse(conn, 500, "Internal Server Error", "format overflow");
@@ -273,6 +309,8 @@ pub const Server = struct {
                 };
                 self.sendJson(conn, 200, "OK", body);
             },
+            .metrics => self.handleMetrics(conn),
+            .deploy => |query| self.handleDeploy(conn, query),
             .list => self.handleList(conn),
             .hibernate => |h| self.handleHibernate(conn, h.app_name, h.id),
             .alarm_set => |a| self.handleAlarmSet(conn, a.app_name, a.id, a.query),
@@ -280,6 +318,132 @@ pub const Server = struct {
             .egg => |e| self.handleEggRoute(conn, e.app_name, e.id),
             .not_found => self.sendErrorResponse(conn, 404, "Not Found", "route not found"),
         }
+    }
+
+    fn handleMetrics(self: *Server, conn: *Conn) void {
+        var body_buf: [2048]u8 = undefined;
+        const body = std.fmt.bufPrint(
+            &body_buf,
+            \\# TYPE eggs_active_eggs gauge
+            \\eggs_active_eggs {d}
+            \\# TYPE eggs_active_conns gauge
+            \\eggs_active_conns {d}
+            \\# TYPE eggs_active_alarms gauge
+            \\eggs_active_alarms {d}
+            \\# TYPE eggs_requests_total counter
+            \\eggs_requests_total {d}
+            \\# TYPE eggs_spawns_total counter
+            \\eggs_spawns_total {d}
+            \\# TYPE eggs_hibernations_total counter
+            \\eggs_hibernations_total {d}
+            \\# TYPE eggs_crashes_total counter
+            \\eggs_crashes_total {d}
+            \\# TYPE eggs_alarms_fired_total counter
+            \\eggs_alarms_fired_total {d}
+            \\# TYPE eggs_s3_pulls_total counter
+            \\eggs_s3_pulls_total {d}
+            \\# TYPE eggs_s3_pushes_total counter
+            \\eggs_s3_pushes_total {d}
+            \\# TYPE eggs_s3_backups_total counter
+            \\eggs_s3_backups_total {d}
+            \\# TYPE eggs_peer_forwards_total counter
+            \\eggs_peer_forwards_total {d}
+            \\# TYPE eggs_deploys_total counter
+            \\eggs_deploys_total {d}
+            \\
+        ,
+            .{
+                self.eggs.pool.activeCount(),
+                self.conn_pool.activeCount(),
+                self.alarms.active_count,
+                self.requests_total,
+                self.eggs.spawns_total,
+                self.eggs.hibernations_total,
+                self.eggs.crashes_total,
+                self.alarms.fired_total,
+                self.eggs.s3_pulls_total,
+                self.eggs.s3_pushes_total,
+                self.eggs.s3_backups_total,
+                self.peer_forwards_total,
+                self.deploys_total,
+            },
+        ) catch {
+            self.sendErrorResponse(conn, 500, "Internal Server Error", "metrics format overflow");
+            return;
+        };
+        self.sendText(conn, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", body);
+    }
+
+    fn handleDeploy(self: *Server, conn: *Conn, query: []const u8) void {
+        const app_name = parseQueryParam(query, "app") orelse "default";
+        const entry_path = parseQueryParam(query, "entry") orelse {
+            self.sendErrorResponse(conn, 400, "Bad Request", "missing entry query param");
+            return;
+        };
+        if (!http.isValidAppName(app_name) or entry_path.len == 0 or entry_path.len >= config.MAX_PATH_BYTES) {
+            self.sendErrorResponse(conn, 400, "Bad Request", "invalid app name or entry path");
+            return;
+        }
+        std.Io.Dir.cwd().access(self.io, entry_path, .{}) catch {
+            self.sendErrorResponse(conn, 404, "Not Found", "entry file not found");
+            return;
+        };
+
+        const app_i: u8 = if (self.cfg.findApp(app_name)) |existing|
+            existing
+        else blk: {
+            if (self.cfg.app_count >= config.MAX_APPS) {
+                self.sendErrorResponse(conn, 503, "Service Unavailable", "max apps reached");
+                return;
+            }
+            const next_i = self.cfg.app_count;
+            @memcpy(self.deployed_names[next_i][0..app_name.len], app_name);
+            self.cfg.apps[next_i].name = self.deployed_names[next_i][0..app_name.len];
+            self.cfg.app_count += 1;
+            break :blk next_i;
+        };
+
+        @memcpy(self.deployed_entries[app_i][0..entry_path.len], entry_path);
+        const stored_entry = self.deployed_entries[app_i][0..entry_path.len];
+        self.cfg.apps[app_i].entry_path = stored_entry;
+        if (app_i == 0) self.cfg.entry_path = stored_entry;
+
+        // Rolling reload: hibernate idle eggs immediately, mark busy eggs for reload on drain.
+        var reloading: u16 = 0;
+        const now_ms = egg_table.nowMs();
+        for (0..config.MAX_EGGS) |i| {
+            const egg_idx: u16 = @intCast(i);
+            if (self.eggs.app_idx[egg_idx] != app_i) continue;
+            switch (self.eggs.states[egg_idx]) {
+                .warm => {
+                    reloading += 1;
+                    if (self.eggs.in_flight[egg_idx] == 0) {
+                        self.eggs.beginHibernate(egg_idx, now_ms);
+                        if (!sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/hibernate")) {
+                            self.eggs.killSlot(egg_idx, .TERM);
+                        }
+                    } else {
+                        self.eggs.reload_pending[egg_idx] = true;
+                    }
+                },
+                .hatching => {
+                    reloading += 1;
+                    self.eggs.reload_pending[egg_idx] = true;
+                },
+                .free, .hibernating => {},
+            }
+        }
+
+        self.deploys_total += 1;
+        log.emit(self.cfg.node_id, "app_deploy", app_name, "-", "\"reloading\":{d}", .{reloading});
+
+        var body_buf: [512]u8 = undefined;
+        const body = std.fmt.bufPrint(
+            &body_buf,
+            "{{\"ok\":true,\"app\":\"{s}\",\"entry\":\"{s}\",\"reloading\":{d}}}",
+            .{ app_name, stored_entry, reloading },
+        ) catch "{\"ok\":true}";
+        self.sendJson(conn, 200, "OK", body);
     }
 
     fn handleList(self: *Server, conn: *Conn) void {
@@ -433,8 +597,8 @@ pub const Server = struct {
             return;
         };
 
-        self.eggs.spawnProcess(idx, self.io, self.cfg, self.allocator) catch |err| {
-            std.debug.print("eggs: spawn failed for '{s}/{s}': {s}\n", .{ app_name, id, @errorName(err) });
+        const outcome = self.eggs.spawnProcess(idx, self.io, self.cfg, self.allocator) catch |err| {
+            log.emit(self.cfg.node_id, "egg_hatch_error", app_name, id, "\"err\":\"{s}\"", .{@errorName(err)});
             self.eggs.clearSlot(idx);
             if (err == storage.StorageError.LeaseConflict) {
                 self.sendErrorResponse(conn, 409, "Conflict", "remote lease conflict");
@@ -444,8 +608,64 @@ pub const Server = struct {
             return;
         };
 
-        conn.egg_idx = idx;
-        self.conn_states[conn.idx] = .waiting_hatch;
+        switch (outcome) {
+            .spawned => {
+                conn.egg_idx = idx;
+                self.conn_states[conn.idx] = .waiting_hatch;
+            },
+            .owned_by_peer => |peer| {
+                self.eggs.clearSlot(idx);
+                if (conn.parsed.forwarded) {
+                    self.sendErrorResponse(conn, 508, "Loop Detected", "cross-node forwarding loop");
+                    return;
+                }
+                self.startPeerForward(conn, app_name, id, peer);
+            },
+        }
+    }
+
+    fn startPeerForward(
+        self: *Server,
+        conn: *Conn,
+        app_name: []const u8,
+        egg_id: []const u8,
+        peer: storage.PeerOwner,
+    ) void {
+        const req_len = http.buildPeerForwardRequest(
+            &conn.write_buf,
+            conn.parsed,
+            conn.read_buf[0..conn.read_len],
+        ) catch {
+            self.sendErrorResponse(conn, 413, "Payload Too Large", "request head exceeds forward buffer");
+            return;
+        };
+
+        const addr = std.Io.net.IpAddress.resolve(self.io, peer.hostSlice(), peer.port) catch {
+            self.sendErrorResponse(conn, 502, "Bad Gateway", "peer resolve failed");
+            return;
+        };
+        const upstream = xev.TCP.init(addr) catch {
+            self.sendErrorResponse(conn, 502, "Bad Gateway", "peer socket init failed");
+            return;
+        };
+
+        self.peer_forwards_total += 1;
+        log.emit(self.cfg.node_id, "peer_forward", app_name, egg_id, "\"peer\":\"{s}:{d}\"", .{ peer.hostSlice(), peer.port });
+
+        conn.egg_idx = NO_EGG;
+        conn.egg_counted = false;
+        conn.upstream_tcp = upstream;
+        conn.upstream_open = true;
+        conn.write_len = req_len;
+        conn.write_off = 0;
+        conn.resp_len = 0;
+        conn.resp_off = 0;
+        conn.upstream_eof = false;
+        conn.sent_any_resp = false;
+        conn.is_direct_response = false;
+        self.conn_states[conn.idx] = .connecting_upstream;
+
+        conn.upstream_tcp.connect(&self.loop, &conn.comp, addr, Conn, conn, onUpstreamConnect);
     }
 
     fn startEggForward(self: *Server, conn: *Conn) void {
@@ -763,7 +983,15 @@ pub const Server = struct {
 
         conn.sent_any_resp = true;
         if (conn.is_direct_response or conn.upstream_eof) {
-            self.closeConn(conn);
+            if (conn.parsed.keep_alive and
+                conn.is_direct_response and
+                conn.client_open and
+                conn.keep_alive_count < config.MAX_KEEP_ALIVE_REQS)
+            {
+                self.reuseKeepAliveConn(conn);
+            } else {
+                self.closeConn(conn);
+            }
             return .disarm;
         }
 
@@ -964,7 +1192,19 @@ pub const Server = struct {
     }
 
     fn sendJson(self: *Server, conn: *Conn, status: u16, reason: []const u8, body: []const u8) void {
-        const len = http.writeJsonResponse(&conn.write_buf, status, reason, body) catch {
+        self.sendText(conn, status, reason, "application/json", body);
+    }
+
+    fn sendText(
+        self: *Server,
+        conn: *Conn,
+        status: u16,
+        reason: []const u8,
+        content_type: []const u8,
+        body: []const u8,
+    ) void {
+        const allow_ka = conn.parsed.keep_alive and conn.keep_alive_count < config.MAX_KEEP_ALIVE_REQS;
+        const len = http.writeTextResponseConn(&conn.write_buf, status, reason, content_type, body, allow_ka) catch {
             self.closeConn(conn);
             return;
         };
@@ -988,20 +1228,60 @@ pub const Server = struct {
         self.sendJson(conn, status, reason, body);
     }
 
-    fn closeConn(self: *Server, conn: *Conn) void {
-        if (self.conn_states[conn.idx] == .closing or self.conn_states[conn.idx] == .free) return;
-        self.conn_states[conn.idx] = .closing;
-
+    fn releaseEggRef(self: *Server, conn: *Conn) void {
         if (conn.egg_counted and conn.egg_idx < config.MAX_EGGS) {
-            if (self.eggs.in_flight[conn.egg_idx] > 0) {
-                self.eggs.in_flight[conn.egg_idx] -= 1;
+            const egg_idx = conn.egg_idx;
+            if (self.eggs.in_flight[egg_idx] > 0) {
+                self.eggs.in_flight[egg_idx] -= 1;
             }
-            if (self.eggs.states[conn.egg_idx] == .warm) {
-                self.eggs.last_active_ms[conn.egg_idx] = egg_table.nowMs();
+            const now_ms = egg_table.nowMs();
+            if (self.eggs.states[egg_idx] == .warm) {
+                self.eggs.last_active_ms[egg_idx] = now_ms;
+                if (self.eggs.reload_pending[egg_idx] and self.eggs.in_flight[egg_idx] == 0) {
+                    self.eggs.beginHibernate(egg_idx, now_ms);
+                    if (!sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/hibernate")) {
+                        self.eggs.killSlot(egg_idx, .TERM);
+                    }
+                }
             }
             conn.egg_counted = false;
         }
         conn.egg_idx = NO_EGG;
+    }
+
+    fn reuseKeepAliveConn(self: *Server, conn: *Conn) void {
+        assert(conn.client_open);
+        assert(!conn.upstream_open);
+        assert(!conn.egg_counted);
+        assert(conn.keep_alive_count < config.MAX_KEEP_ALIVE_REQS);
+
+        conn.keep_alive_count += 1;
+        conn.egg_idx = NO_EGG;
+        conn.read_len = 0;
+        conn.req_body_remaining = 0;
+        conn.write_len = 0;
+        conn.write_off = 0;
+        conn.resp_len = 0;
+        conn.resp_off = 0;
+        conn.upstream_eof = false;
+        conn.sent_any_resp = false;
+        conn.is_direct_response = false;
+        self.conn_states[conn.idx] = .reading_client;
+        conn.client_tcp.read(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = &conn.read_buf },
+            Conn,
+            conn,
+            onClientRead,
+        );
+    }
+
+    fn closeConn(self: *Server, conn: *Conn) void {
+        if (self.conn_states[conn.idx] == .closing or self.conn_states[conn.idx] == .free) return;
+        self.conn_states[conn.idx] = .closing;
+
+        self.releaseEggRef(conn);
 
         if (conn.upstream_open) {
             _ = std.c.shutdown(conn.upstream_tcp.fd, std.c.SHUT.RDWR);
@@ -1074,7 +1354,7 @@ pub const Server = struct {
         const now_ms = egg_table.nowMs();
         self.eggs.reapExited(self.io, self.cfg, self.allocator, now_ms, &self.alarms);
 
-        // 1. Check active eggs: readiness, idle hibernation, alarm sync, grace timeout.
+        // 1. Check active eggs: readiness, idle hibernation, periodic WAL backup, alarms, grace timeout.
         for (0..config.MAX_EGGS) |i| {
             const egg_idx: u16 = @intCast(i);
             switch (self.eggs.states[egg_idx]) {
@@ -1100,12 +1380,18 @@ pub const Server = struct {
                         self.alarms.set(self.eggs.app_idx[egg_idx], self.eggs.getId(egg_idx), fire_at) catch {};
                     }
                     if (self.eggs.in_flight[egg_idx] == 0 and
-                        now_ms - self.eggs.last_active_ms[egg_idx] >= self.cfg.idle_timeout_ms)
+                        (self.eggs.reload_pending[egg_idx] or
+                            now_ms - self.eggs.last_active_ms[egg_idx] >= self.cfg.idle_timeout_ms))
                     {
                         self.eggs.beginHibernate(egg_idx, now_ms);
                         if (!sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/hibernate")) {
                             self.eggs.killSlot(egg_idx, .TERM);
                         }
+                    } else if (self.cfg.s3Enabled() and self.cfg.backup_interval_ms > 0 and
+                        now_ms - self.eggs.last_backup_ms[egg_idx] >= self.cfg.backup_interval_ms)
+                    {
+                        self.eggs.last_backup_ms[egg_idx] = now_ms;
+                        self.backupEgg(egg_idx);
                     }
                 },
                 .hibernating => {
@@ -1136,11 +1422,14 @@ pub const Server = struct {
                     .hibernating, .free => {},
                 }
             } else if (self.eggs.allocateSlot(alarm_app, alarm_id, self.cfg.base_egg_port, now_ms)) |egg_idx| {
-                self.eggs.spawnProcess(egg_idx, self.io, self.cfg, self.allocator) catch {
+                const outcome = self.eggs.spawnProcess(egg_idx, self.io, self.cfg, self.allocator) catch {
                     self.eggs.clearSlot(egg_idx);
                     continue;
                 };
-                self.pending_alarm[egg_idx] = true;
+                switch (outcome) {
+                    .spawned => self.pending_alarm[egg_idx] = true,
+                    .owned_by_peer => self.eggs.clearSlot(egg_idx),
+                }
             }
         }
 
@@ -1153,6 +1442,23 @@ pub const Server = struct {
             onSweepTimer,
         );
         return .disarm;
+    }
+
+    fn backupEgg(self: *Server, egg_idx: u16) void {
+        const app_i = self.eggs.app_idx[egg_idx];
+        const app_name = self.cfg.apps[app_i].name;
+        const egg_id = self.eggs.getId(egg_idx);
+        const egg_dir = self.eggs.getEggDir(egg_idx);
+
+        _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/checkpoint");
+        var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+        const db_path = std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir}) catch return;
+        storage.pushSnapshot(self.io, self.allocator, self.cfg, app_name, egg_id, db_path) catch |err| {
+            log.emit(self.cfg.node_id, "s3_backup_error", app_name, egg_id, "\"err\":\"{s}\"", .{@errorName(err)});
+            return;
+        };
+        self.eggs.s3_backups_total += 1;
+        log.emit(self.cfg.node_id, "s3_backup", app_name, egg_id, "\"epoch\":{d}", .{self.eggs.epochs[egg_idx]});
     }
 
     fn wakeWaitingConns(self: *Server, egg_idx: u16, ready: bool) void {
@@ -1170,15 +1476,20 @@ pub const Server = struct {
     }
 };
 
-fn parseInMs(query: []const u8) ?i64 {
+fn parseQueryParam(query: []const u8, key: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, query, '&');
     while (it.next()) |kv| {
-        if (std.mem.startsWith(u8, kv, "in_ms=")) {
-            const v = std.fmt.parseInt(i64, kv["in_ms=".len..], 10) catch return null;
-            return @max(0, v);
+        if (std.mem.startsWith(u8, kv, key) and kv.len > key.len and kv[key.len] == '=') {
+            return kv[key.len + 1 ..];
         }
     }
     return null;
+}
+
+fn parseInMs(query: []const u8) ?i64 {
+    const val = parseQueryParam(query, "in_ms") orelse return null;
+    const v = std.fmt.parseInt(i64, val, 10) catch return null;
+    return @max(0, v);
 }
 
 fn probeLoopbackPort(io: std.Io, port: u16) bool {
