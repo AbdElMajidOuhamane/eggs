@@ -19,6 +19,8 @@ pub const HIBERNATE_GRACE_MS: i64 = 2000;
 pub const SWEEP_INTERVAL_MS: u64 = 100;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_ENV_VAL_BYTES: usize = 1024;
+pub const MAX_ADMIN_TOKEN_LEN: usize = 256;
+pub const MAX_KEEP_ALIVE_REQS: u16 = 128;
 
 comptime {
     assert(MAX_EGGS > 0 and MAX_EGGS % 64 == 0 and MAX_EGGS < std.math.maxInt(u16));
@@ -33,6 +35,8 @@ comptime {
     assert(HATCH_TIMEOUT_MS > 0);
     assert(HIBERNATE_GRACE_MS > 0);
     assert(SWEEP_INTERVAL_MS > 0);
+    assert(MAX_ADMIN_TOKEN_LEN > 0 and MAX_ADMIN_TOKEN_LEN <= 1024);
+    assert(MAX_KEEP_ALIVE_REQS > 0);
 }
 
 pub const AppSpec = struct {
@@ -72,6 +76,7 @@ pub const Config = struct {
     s3_insecure_tls: bool = false,
     node_id: []const u8 = "node-1",
     advertise_addr: ?[]const u8 = null,
+    admin_token: ?[]const u8 = null,
 
     pub fn initDefaultApp(self: *Config) void {
         self.apps[0] = .{
@@ -103,6 +108,7 @@ pub const DeployConfig = struct {
     target: []const u8 = "http://127.0.0.1:8787",
     app: []const u8 = "default",
     entry: []const u8 = "",
+    token: ?[]const u8 = null,
     show_help: bool = false,
 };
 
@@ -216,6 +222,9 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         } else if (matchValueFlag(arg, args, &i, "--advertise-addr")) |val| {
             if (val.len == 0) return ParseError.InvalidValue;
             cfg.advertise_addr = val;
+        } else if (matchValueFlag(arg, args, &i, "--admin-token")) |val| {
+            if (val.len == 0 or val.len > MAX_ADMIN_TOKEN_LEN) return ParseError.InvalidValue;
+            cfg.admin_token = val;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return ParseError.UnknownFlag;
         } else {
@@ -242,6 +251,9 @@ pub fn parseDeployArgs(args: []const []const u8) ParseError!DeployConfig {
         } else if (matchValueFlag(arg, args, &i, "--entry")) |val| {
             if (val.len == 0) return ParseError.InvalidValue;
             dc.entry = val;
+        } else if (matchValueFlag(arg, args, &i, "--token")) |val| {
+            if (val.len == 0 or val.len > MAX_ADMIN_TOKEN_LEN) return ParseError.InvalidValue;
+            dc.token = val;
         } else {
             return ParseError.UnknownFlag;
         }
@@ -273,7 +285,7 @@ pub fn printUsage() void {
         \\
         \\Usage:
         \\  eggs [options]
-        \\  eggs deploy --target <url> --app <name> --entry <path>
+        \\  eggs deploy --target <url> --app <name> --entry <path> [--token <secret>]
         \\
         \\Options:
         \\  --host <ip>               Bind address (default: 127.0.0.1)
@@ -302,6 +314,7 @@ pub fn printUsage() void {
         \\  --s3-insecure-tls         Skip TLS cert verification for self-signed S3 endpoints
         \\  --node-id <id>            Node identifier for lease ownership (default: node-1)
         \\  --advertise-addr <h:p>    Peer-reachable host:port for cross-node forwarding
+        \\  --admin-token <secret>    Require Authorization: Bearer <secret> on /_eggs/* routes
         \\  -h, --help                Show this help
         \\
     ;
@@ -321,9 +334,14 @@ test "parseArgs backup, advertise-addr, and deploy" {
     try std.testing.expectEqualStrings("10.0.0.2:8787", cfg.advertise_addr.?);
     try std.testing.expect(cfg.s3_insecure_tls);
 
-    const dargs = [_][]const u8{ "--target", "http://127.0.0.1:8787", "--app", "chat", "--entry", "examples/chat.js" };
+    const dargs = [_][]const u8{ "--target", "http://127.0.0.1:8787", "--app", "chat", "--entry", "examples/chat.js", "--token", "sec1" };
     const dc = try parseDeployArgs(&dargs);
     try std.testing.expectEqualStrings("http://127.0.0.1:8787", dc.target);
     try std.testing.expectEqualStrings("chat", dc.app);
     try std.testing.expectEqualStrings("examples/chat.js", dc.entry);
+    try std.testing.expectEqualStrings("sec1", dc.token.?);
+
+    var too_long_buf: [MAX_ADMIN_TOKEN_LEN + 1]u8 = @splat('x');
+    const bad_tok = [_][]const u8{ "eggs", "--admin-token", &too_long_buf };
+    try std.testing.expectError(ParseError.InvalidValue, parseArgs(&bad_tok));
 }

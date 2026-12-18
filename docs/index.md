@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="../assets/eggs-mascot.png" alt="Eggs mascot" width="120" />
+</p>
+
 # `eggs` Documentation
 
 `eggs` is a single-binary Zig + `libxev` stateful actor daemon built specifically for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime.
@@ -56,7 +60,7 @@ export default {
 ### 3. Start the Daemon
 
 ```sh
-./zig-out/bin/eggs --entry app.js --port 8787 --idle-ms 5000
+./zig-out/bin/eggs --entry app.js --port 8787 --idle-ms 5000 --admin-token my-secret
 ```
 
 ### 4. Send Requests by Egg ID
@@ -67,16 +71,16 @@ curl -s http://127.0.0.1:8787/eggs/user-1/   # {"id":"user-1","hits":1}
 curl -s http://127.0.0.1:8787/eggs/user-1/   # {"id":"user-1","hits":2}
 curl -s http://127.0.0.1:8787/eggs/user-2/   # {"id":"user-2","hits":1}
 
-# Check resident Eggs, metrics, or manually hibernate
-curl -s http://127.0.0.1:8787/_eggs/list
-curl -s http://127.0.0.1:8787/_eggs/metrics
-curl -s -X POST http://127.0.0.1:8787/_eggs/hibernate/user-1
+# Check resident Eggs, metrics, or manually hibernate (pass Bearer token when --admin-token is set)
+curl -s -H "Authorization: Bearer my-secret" http://127.0.0.1:8787/_eggs/list
+curl -s -H "Authorization: Bearer my-secret" http://127.0.0.1:8787/_eggs/metrics
+curl -s -X POST -H "Authorization: Bearer my-secret" http://127.0.0.1:8787/_eggs/hibernate/user-1
 ```
 
 ### 5. Deploy Updates Without Downtime
 
 ```sh
-./zig-out/bin/eggs deploy --target http://127.0.0.1:8787 --app default --entry ./app_v2.js
+./zig-out/bin/eggs deploy --target http://127.0.0.1:8787 --app default --entry ./app_v2.js --token my-secret
 ```
 
 ## Guides

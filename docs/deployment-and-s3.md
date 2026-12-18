@@ -76,10 +76,11 @@ On Linux, `eggs` enables Fairyfly's `--simple-sandbox` by default (Landlock LSM 
 ## Observability & One-Command Deploy
 
 - **Structured JSONL Logs**: Daemon and Egg lifecycle events (`daemon_start`, `egg_hatch`, `egg_hibernate`, `egg_crash`, `s3_backup`, `peer_forward`, `app_deploy`) are emitted as JSON lines to `stderr`.
+- **Admin Auth (`--admin-token`)**: Protect `/_eggs/stats`, `/_eggs/metrics`, `/_eggs/list`, `/_eggs/deploy`, `/_eggs/hibernate`, and `/_eggs/alarm` with a Bearer token (`/_eggs/health` stays public). Required when linking a VPS to a remote control plane.
 - **Prometheus Metrics**: Scrape `GET /_eggs/metrics` for `eggs_active_eggs`, `eggs_requests_total`, `eggs_spawns_total`, `eggs_s3_backups_total`, `eggs_peer_forwards_total`, and `eggs_deploys_total`.
 - **Zero-Downtime Rolling Deploy**:
   ```sh
-  ./zig-out/bin/eggs deploy --target http://127.0.0.1:8787 --app default --entry ./v2.js
+  ./zig-out/bin/eggs deploy --target http://127.0.0.1:8787 --app default --entry ./v2.js --token my-secret
   ```
   Idle Eggs hibernate immediately; busy Eggs drain in-flight requests and reload on the next request.
 
@@ -97,3 +98,5 @@ On Linux, `eggs` enables Fairyfly's `--simple-sandbox` by default (Landlock LSM 
 | `MAX_ALARMS` | `256` | Maximum pending durable alarms |
 | `MAX_REQ_BODY_BYTES` | `4 MB` | Maximum streamed request body size |
 | `MAX_SNAPSHOT_BYTES` | `32 MB` | Maximum S3 snapshot upload/download size |
+| `MAX_ADMIN_TOKEN_LEN` | `256` | Maximum `--admin-token` / `--token` byte length |
+| `MAX_KEEP_ALIVE_REQS` | `128` | Maximum HTTP/1.1 keep-alive requests per client socket |

@@ -53,6 +53,7 @@ pub const Conn = struct {
     upstream_eof: bool = false,
     sent_any_resp: bool = false,
     is_direct_response: bool = false,
+    keep_alive_count: u16 = 0,
     comp: xev.Completion = .{},
     up_comp: xev.Completion = .{},
     close_client_comp: xev.Completion = .{},
@@ -183,6 +184,7 @@ pub const Server = struct {
         conn.upstream_eof = false;
         conn.sent_any_resp = false;
         conn.is_direct_response = false;
+        conn.keep_alive_count = 0;
         self.conn_states[idx] = .reading_client;
 
         conn.client_tcp.read(
@@ -256,7 +258,28 @@ pub const Server = struct {
         }
     }
 
+    fn routeRequiresAuth(route: http.Route) bool {
+        return switch (route) {
+            .stats, .metrics, .list, .deploy, .hibernate, .alarm_set, .alarm_cancel => true,
+            .health, .egg, .not_found => false,
+        };
+    }
+
+    fn isAuthorized(self: *const Server, req: http.ParsedRequest) bool {
+        const expected = self.cfg.admin_token orelse return true;
+        assert(expected.len > 0 and expected.len <= config.MAX_ADMIN_TOKEN_LEN);
+        const provided = req.auth_bearer orelse return false;
+        if (provided.len != expected.len) return false;
+        var diff: u8 = 0;
+        for (provided, expected) |a, b| diff |= a ^ b;
+        return diff == 0;
+    }
+
     fn dispatchRequest(self: *Server, conn: *Conn) void {
+        if (routeRequiresAuth(conn.parsed.route) and !self.isAuthorized(conn.parsed)) {
+            self.sendErrorResponse(conn, 401, "Unauthorized", "unauthorized");
+            return;
+        }
         switch (conn.parsed.route) {
             .health => self.sendJson(conn, 200, "OK", "{\"ok\":true}"),
             .stats => {
@@ -960,7 +983,15 @@ pub const Server = struct {
 
         conn.sent_any_resp = true;
         if (conn.is_direct_response or conn.upstream_eof) {
-            self.closeConn(conn);
+            if (conn.parsed.keep_alive and
+                conn.is_direct_response and
+                conn.client_open and
+                conn.keep_alive_count < config.MAX_KEEP_ALIVE_REQS)
+            {
+                self.reuseKeepAliveConn(conn);
+            } else {
+                self.closeConn(conn);
+            }
             return .disarm;
         }
 
@@ -1172,7 +1203,8 @@ pub const Server = struct {
         content_type: []const u8,
         body: []const u8,
     ) void {
-        const len = http.writeTextResponse(&conn.write_buf, status, reason, content_type, body) catch {
+        const allow_ka = conn.parsed.keep_alive and conn.keep_alive_count < config.MAX_KEEP_ALIVE_REQS;
+        const len = http.writeTextResponseConn(&conn.write_buf, status, reason, content_type, body, allow_ka) catch {
             self.closeConn(conn);
             return;
         };
@@ -1196,10 +1228,7 @@ pub const Server = struct {
         self.sendJson(conn, status, reason, body);
     }
 
-    fn closeConn(self: *Server, conn: *Conn) void {
-        if (self.conn_states[conn.idx] == .closing or self.conn_states[conn.idx] == .free) return;
-        self.conn_states[conn.idx] = .closing;
-
+    fn releaseEggRef(self: *Server, conn: *Conn) void {
         if (conn.egg_counted and conn.egg_idx < config.MAX_EGGS) {
             const egg_idx = conn.egg_idx;
             if (self.eggs.in_flight[egg_idx] > 0) {
@@ -1218,6 +1247,41 @@ pub const Server = struct {
             conn.egg_counted = false;
         }
         conn.egg_idx = NO_EGG;
+    }
+
+    fn reuseKeepAliveConn(self: *Server, conn: *Conn) void {
+        assert(conn.client_open);
+        assert(!conn.upstream_open);
+        assert(!conn.egg_counted);
+        assert(conn.keep_alive_count < config.MAX_KEEP_ALIVE_REQS);
+
+        conn.keep_alive_count += 1;
+        conn.egg_idx = NO_EGG;
+        conn.read_len = 0;
+        conn.req_body_remaining = 0;
+        conn.write_len = 0;
+        conn.write_off = 0;
+        conn.resp_len = 0;
+        conn.resp_off = 0;
+        conn.upstream_eof = false;
+        conn.sent_any_resp = false;
+        conn.is_direct_response = false;
+        self.conn_states[conn.idx] = .reading_client;
+        conn.client_tcp.read(
+            &self.loop,
+            &conn.comp,
+            .{ .slice = &conn.read_buf },
+            Conn,
+            conn,
+            onClientRead,
+        );
+    }
+
+    fn closeConn(self: *Server, conn: *Conn) void {
+        if (self.conn_states[conn.idx] == .closing or self.conn_states[conn.idx] == .free) return;
+        self.conn_states[conn.idx] = .closing;
+
+        self.releaseEggRef(conn);
 
         if (conn.upstream_open) {
             _ = std.c.shutdown(conn.upstream_tcp.fd, std.c.SHUT.RDWR);

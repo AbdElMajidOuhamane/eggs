@@ -40,6 +40,7 @@ pub const ParsedRequest = struct {
     keep_alive: bool,
     is_websocket: bool,
     forwarded: bool,
+    auth_bearer: ?[]const u8,
     egg_id_header: ?[]const u8,
     egg_app_header: ?[]const u8,
     route: Route,
@@ -82,6 +83,7 @@ pub fn parseRequest(buf: []const u8) ParseResult {
     var keep_alive = std.mem.eql(u8, version, "HTTP/1.1");
     var is_websocket = false;
     var forwarded = false;
+    var auth_bearer: ?[]const u8 = null;
     var egg_id_header: ?[]const u8 = null;
     var egg_app_header: ?[]const u8 = null;
 
@@ -109,6 +111,10 @@ pub fn parseRequest(buf: []const u8) ParseResult {
             }
         } else if (std.ascii.eqlIgnoreCase(name, "x-eggs-forwarded")) {
             if (std.mem.eql(u8, value, "1")) forwarded = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+            if (value.len > "Bearer ".len and std.ascii.eqlIgnoreCase(value[0.."Bearer ".len], "Bearer ")) {
+                auth_bearer = std.mem.trim(u8, value["Bearer ".len..], " \t");
+            }
         } else if (std.ascii.eqlIgnoreCase(name, "x-egg-id")) {
             egg_id_header = value;
         } else if (std.ascii.eqlIgnoreCase(name, "x-egg-app")) {
@@ -140,6 +146,7 @@ pub fn parseRequest(buf: []const u8) ParseResult {
         .keep_alive = keep_alive,
         .is_websocket = is_websocket,
         .forwarded = forwarded,
+        .auth_bearer = auth_bearer,
         .egg_id_header = egg_id_header,
         .egg_app_header = egg_app_header,
         .route = route,
@@ -377,10 +384,22 @@ pub fn writeTextResponse(
     content_type: []const u8,
     body: []const u8,
 ) error{BufferTooSmall}!usize {
+    return writeTextResponseConn(out, status_code, reason, content_type, body, false);
+}
+
+pub fn writeTextResponseConn(
+    out: []u8,
+    status_code: u16,
+    reason: []const u8,
+    content_type: []const u8,
+    body: []const u8,
+    keep_alive: bool,
+) error{BufferTooSmall}!usize {
+    const conn_val = if (keep_alive) "keep-alive" else "close";
     const res = std.fmt.bufPrint(
         out,
-        "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-        .{ status_code, reason, content_type, body.len, body },
+        "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\n\r\n{s}",
+        .{ status_code, reason, content_type, body.len, conn_val, body },
     ) catch return error.BufferTooSmall;
     return res.len;
 }
@@ -401,10 +420,11 @@ test "parseRequest metrics, deploy, forwarded, and peer forward" {
         else => return error.ExpectedOk,
     }
 
-    const f = "POST /eggs/alpha/inc HTTP/1.1\r\nHost: localhost\r\nX-Eggs-Forwarded: 1\r\n\r\n";
+    const f = "POST /eggs/alpha/inc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sec123\r\nX-Eggs-Forwarded: 1\r\n\r\n";
     switch (parseRequest(f)) {
         .ok => |p| {
             try std.testing.expect(p.forwarded);
+            try std.testing.expectEqualStrings("sec123", p.auth_bearer.?);
             var out: [1024]u8 = undefined;
             const n = try buildPeerForwardRequest(&out, p, f);
             try std.testing.expect(std.mem.startsWith(u8, out[0..n], "POST /eggs/alpha/inc HTTP/1.1\r\n"));

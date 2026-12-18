@@ -39,6 +39,7 @@
 | Status | Meaning |
 |---|---|
 | `400 Bad Request` | Malformed HTTP/1.1 head or unexpected EOF in streamed request body |
+| `401 Unauthorized` | Missing or invalid `Authorization: Bearer <secret>` when `--admin-token` is set |
 | `404 Not Found` | Unknown route, invalid Egg ID, unknown app, or Egg not resident for hibernate |
 | `409 Conflict` | Egg is already hatching/hibernating, has in-flight requests, or remote S3 lease conflict (`412`) |
 | `413 Payload Too Large` | Request `Content-Length` exceeds `MAX_REQ_BODY_BYTES` (4 MB) or headers exceed forward buffer |
@@ -79,4 +80,5 @@
 | `--s3-insecure-tls` | `false` | Skip TLS certificate verification for self-signed S3 endpoints |
 | `--node-id <id>` | `node-1` | Node identifier recorded in remote leases |
 | `--advertise-addr <host:port>` | `<host>:<port>` | Peer-reachable address for cross-node forwarding |
+| `--admin-token <secret>` | *(none)* | Require `Authorization: Bearer <secret>` on `/_eggs/*` routes (`/_eggs/health` stays public; max 256 bytes) |
 | `-h, --help` | — | Print usage summary |

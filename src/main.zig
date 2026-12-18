@@ -56,11 +56,18 @@ fn runDeploy(io: std.Io, args: []const []const u8) !void {
     defer stream.close(io);
 
     var req_buf: [2048]u8 = undefined;
-    const req = try std.fmt.bufPrint(
-        &req_buf,
-        "POST /_eggs/deploy?app={s}&entry={s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        .{ dc.app, dc.entry, ep.host, ep.port },
-    );
+    const req = if (dc.token) |tok|
+        try std.fmt.bufPrint(
+            &req_buf,
+            "POST /_eggs/deploy?app={s}&entry={s} HTTP/1.1\r\nHost: {s}:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            .{ dc.app, dc.entry, ep.host, ep.port, tok },
+        )
+    else
+        try std.fmt.bufPrint(
+            &req_buf,
+            "POST /_eggs/deploy?app={s}&entry={s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            .{ dc.app, dc.entry, ep.host, ep.port },
+        );
 
     var wbuf: [2048]u8 = undefined;
     var w = stream.writer(io, &wbuf);
