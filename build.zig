@@ -1,14 +1,36 @@
 const std = @import("std");
 
+fn eggsModule(
+    b: *std.Build,
+    root_src: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    xev_shim: *std.Build.Module,
+    eggcfg_mod: *std.Build.Module,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path(root_src),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "xev", .module = xev_shim },
+            .{ .name = "eggcfg", .module = eggcfg_mod },
+        },
+    });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const io_uring = b.option(bool, "io_uring", "Use io_uring backend on Linux (default: true; -Dio_uring=false selects epoll)") orelse true;
+    const strip = b.option(bool, "strip", "Strip debug info from the executable (default: true)") orelse true;
 
     const eggcfg_opts = b.addOptions();
     eggcfg_opts.addOption(bool, "io_uring", io_uring);
     const eggcfg_mod = eggcfg_opts.createModule();
 
+    // Shared by exe, fuzzers, and tests so the three roots never drift apart.
     const xev_shim = b.addModule("xev-shim", .{
         .root_source_file = b.path("src/core/xev.zig"),
         .imports = &.{
@@ -20,21 +42,12 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const exe_mod = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "xev", .module = xev_shim },
-            .{ .name = "eggcfg", .module = eggcfg_mod },
-        },
-    });
-
+    // ── Executable ──
     const exe = b.addExecutable(.{
         .name = "eggs",
-        .root_module = exe_mod,
+        .root_module = eggsModule(b, "src/main.zig", target, optimize, xev_shim, eggcfg_mod),
     });
+    exe.root_module.strip = strip;
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -43,19 +56,35 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the eggs daemon");
     run_step.dependOn(&run_cmd.step);
 
-    const test_mod = b.createModule(.{
-        .root_source_file = b.path("src/unit_tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "xev", .module = xev_shim },
-            .{ .name = "eggcfg", .module = eggcfg_mod },
-        },
+    // ── Fuzzers: deterministic, seed-driven parser & state-machine fuzzers (src/fuzz_tests.zig).
+    // Run: zig build fuzz -- <target|smoke> [seed] [--events-max=N]
+    const fuzz_exe = b.addExecutable(.{
+        .name = "fuzz",
+        .root_module = eggsModule(b, "src/fuzz_tests.zig", target, optimize, xev_shim, eggcfg_mod),
     });
+    fuzz_exe.stack_size = 4 * 1024 * 1024;
+    fuzz_exe.root_module.omit_frame_pointer = false;
+    fuzz_exe.root_module.strip = false;
 
-    const unit_tests = b.addTest(.{ .root_module = test_mod });
+    const install_fuzz = b.addInstallArtifact(fuzz_exe, .{});
+    const fuzz_build_step = b.step("fuzz:build", "Build fuzzers (no run)");
+    fuzz_build_step.dependOn(&install_fuzz.step);
+
+    const fuzz_run = b.addRunArtifact(fuzz_exe);
+    fuzz_run.addPassthruArgs();
+    const fuzz_step = b.step("fuzz", "Run fuzzers (see src/fuzz_tests.zig)");
+    fuzz_step.dependOn(&fuzz_run.step);
+
+    // ── Unit tests & kcov binary ──
+    const unit_tests = b.addTest(.{
+        .root_module = eggsModule(b, "src/unit_tests.zig", target, optimize, xev_shim, eggcfg_mod),
+    });
+    unit_tests.root_module.strip = false;
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
+
+    const install_tests = b.addInstallArtifact(unit_tests, .{ .dest_sub_path = "eggs-test" });
+    const test_build_step = b.step("test:build", "Build the test binary (no run, for kcov)");
+    test_build_step.dependOn(&install_tests.step);
 }

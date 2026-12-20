@@ -112,3 +112,7 @@ S3 features require both `--s3-endpoint` and `--s3-bucket`:
 ```
 
 Objects are stored path-style at `/<bucket>/eggs/<app>/<id>/lease.json` and `/<bucket>/eggs/<app>/<id>/egg.db` (the app segment is `default` for the default app). See [Deployment & S3 Sync](docs/deployment-and-s3.md) for lease conflict, peer forwarding, backup, and snapshot details.
+
+## License
+
+Proprietary — All Rights Reserved. Reverse engineering, decompilation, disassembly, modification, and redistribution are prohibited without prior written permission. See [LICENSE](LICENSE) for full terms.

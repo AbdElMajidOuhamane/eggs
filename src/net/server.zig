@@ -1354,6 +1354,21 @@ pub const Server = struct {
         const now_ms = egg_table.nowMs();
         self.eggs.reapExited(self.io, self.cfg, self.allocator, now_ms, &self.alarms);
 
+        // Fail any connections waiting on an egg that crashed during hatch and was just reaped.
+        for (0..config.MAX_EGGS) |i| {
+            if (self.eggs.states[i] == .free) {
+                self.pending_alarm[i] = false;
+            }
+        }
+        for (0..config.MAX_CONNS) |i| {
+            if (self.conn_states[i] != .waiting_hatch) continue;
+            const egg_idx = self.conns[i].egg_idx;
+            if (egg_idx >= config.MAX_EGGS or self.eggs.states[egg_idx] != .hatching) {
+                self.conns[i].egg_idx = NO_EGG;
+                self.sendErrorResponse(&self.conns[i], 502, "Bad Gateway", "egg crashed during hatch");
+            }
+        }
+
         // 1. Check active eggs: readiness, idle hibernation, periodic WAL backup, alarms, grace timeout.
         for (0..config.MAX_EGGS) |i| {
             const egg_idx: u16 = @intCast(i);
@@ -1470,6 +1485,7 @@ pub const Server = struct {
             if (ready) {
                 self.startEggForward(conn);
             } else {
+                conn.egg_idx = NO_EGG;
                 self.sendErrorResponse(conn, 504, "Gateway Timeout", "egg failed to hatch in time");
             }
         }

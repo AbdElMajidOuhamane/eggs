@@ -7,6 +7,8 @@ zig-pkg/
 
 # Runtime state & SQLite files
 .eggs-data/
+eggs-kanban-data/
+kcov-output/
 *.db
 *.db-wal
 *.db-shm
