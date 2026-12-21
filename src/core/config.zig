@@ -39,6 +39,8 @@ comptime {
     assert(MAX_KEEP_ALIVE_REQS > 0);
 }
 
+pub const LogFormat = enum { auto, pretty, json };
+
 pub const AppSpec = struct {
     name: []const u8 = "",
     entry_path: []const u8 = "",
@@ -77,6 +79,7 @@ pub const Config = struct {
     node_id: []const u8 = "node-1",
     advertise_addr: ?[]const u8 = null,
     admin_token: ?[]const u8 = null,
+    log_format: LogFormat = .auto,
 
     pub fn initDefaultApp(self: *Config) void {
         self.apps[0] = .{
@@ -134,12 +137,19 @@ pub fn isValidName(name: []const u8, max_len: usize) bool {
 }
 
 pub fn parseArgs(args: []const []const u8) ParseError!Config {
+    var unused: ?[]const u8 = null;
+    return parseArgsDiag(args, &unused);
+}
+
+pub fn parseArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseError!Config {
     var cfg: Config = .{};
     cfg.initDefaultApp();
+    err_arg_out.* = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        err_arg_out.* = arg;
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             cfg.show_help = true;
             return cfg;
@@ -225,20 +235,30 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         } else if (matchValueFlag(arg, args, &i, "--admin-token")) |val| {
             if (val.len == 0 or val.len > MAX_ADMIN_TOKEN_LEN) return ParseError.InvalidValue;
             cfg.admin_token = val;
+        } else if (matchValueFlag(arg, args, &i, "--log-format")) |val| {
+            cfg.log_format = std.meta.stringToEnum(LogFormat, val) orelse return ParseError.InvalidValue;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return ParseError.UnknownFlag;
         } else {
             return ParseError.UnknownFlag;
         }
     }
+    err_arg_out.* = null;
     return cfg;
 }
 
 pub fn parseDeployArgs(args: []const []const u8) ParseError!DeployConfig {
+    var unused: ?[]const u8 = null;
+    return parseDeployArgsDiag(args, &unused);
+}
+
+pub fn parseDeployArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseError!DeployConfig {
     var dc: DeployConfig = .{};
+    err_arg_out.* = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        err_arg_out.* = arg;
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             dc.show_help = true;
             return dc;
@@ -258,7 +278,11 @@ pub fn parseDeployArgs(args: []const []const u8) ParseError!DeployConfig {
             return ParseError.UnknownFlag;
         }
     }
-    if (!dc.show_help and dc.entry.len == 0) return ParseError.MissingValue;
+    if (!dc.show_help and dc.entry.len == 0) {
+        err_arg_out.* = "--entry";
+        return ParseError.MissingValue;
+    }
+    err_arg_out.* = null;
     return dc;
 }
 
