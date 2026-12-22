@@ -5,7 +5,7 @@ This page lists failure modes and limitations that follow directly from the curr
 ## Daemon Won't Start / Build Issues
 
 - **`io_uring unavailable`**: On Linux the default build uses `io_uring`. Rebuild `eggs` with `zig build -Doptimize=ReleaseFast -Dio_uring=false` (epoll) or relax the container seccomp profile. There is no runtime fallback.
-- **Argument errors**: Unknown flags, missing flag values, invalid numbers, duplicate apps, or too many apps print an argument error + usage and exit `1`. Deploy also errors if `--entry` is missing.
+- **Argument errors**: Unknown flags, missing flag values, invalid numbers, duplicate apps, or too many apps print a short `error:` line with a `hint: run '<cmd> --help' ...` message and exit `1`. Deploy also errors if `--entry` is missing.
 - **`--help`**: Exits immediately after printing usage; arguments after `--help` are not parsed.
 
 ## Hatch / Request Failures
@@ -13,7 +13,8 @@ This page lists failure modes and limitations that follow directly from the curr
 | Symptom | Likely Cause / What the Code Does |
 |---|---|
 | `500 {"error":"failed to hatch egg"}` | `spawnProcess` failed: missing `ff`, bad entry/boot path, directory permission issue, S3 error during lease/pull, or lease write failure. Check `egg_hatch_error` JSONL event and `ff` stderr output. |
-| `504 {"error":"egg failed to hatch in time"}` | The loopback port did not become connectable within `HATCH_TIMEOUT_MS` (5000 ms, checked every 100 ms). The process is sent `SIGKILL` and the slot is cleared. Common causes: `ff` failed to import the entry or boot script, port conflict in `--base-port..--base-port+127`, or caps too tight. |
+| `504 {"error":"egg failed to hatch in time"}` | The loopback port did not become connectable within `HATCH_TIMEOUT_MS` (5000 ms, checked every 1 ms via `hatch_timer`). The process is sent `SIGKILL` and the slot is cleared. Common causes: `ff` failed to import the entry or boot script, port conflict in `--base-port..--base-port+127`, or caps too tight. |
+| `502 {"error":"egg crashed during hatch"}` | The Egg process exited before its loopback port became connectable. Check `egg_crash` and interleaved `ff` stderr for import, permission, or runtime errors. |
 | `502 {"error":"empty response from egg"}` / connect/write/read errors | The Egg process died or closed without sending a complete response, or peer/upstream connection failed. Check interleaved `ff` stderr. |
 | `503 {"error":"egg is hibernating, retry shortly"}` | The slot is still `hibernating` while the old process exits and is reaped by the 100 ms sweep. Retry shortly; the next request will hatch a fresh process. |
 | `503 {"error":"max eggs capacity reached"}` | All `MAX_EGGS` (128) slots are non-free. Idle warm Eggs eventually hibernate; manual hibernate requires zero `in_flight`. |
@@ -24,6 +25,8 @@ This page lists failure modes and limitations that follow directly from the curr
 | `400 {"error":"unexpected EOF in request body"}` | Client disconnected before the streamed request body's `Content-Length` bytes were received. |
 | `508 {"error":"cross-node forwarding loop"}` | Request already had `X-Eggs-Forwarded: 1`, yet this node still saw an active remote lease owned by another node. |
 | `404` for an app route | Unknown app name, invalid Egg ID/app name, or malformed route. |
+
+- **Host environment variables aren't visible inside Eggs**: `--allow-env` is fixed to `EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR`, and the daemon only forwards those plus `FF_WATCH_PARENT` and `PATH` to child processes. Secrets (such as API keys) cannot be passed via arbitrary environment variables.
 
 ## Admin Auth
 

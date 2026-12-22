@@ -4,6 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("core/config.zig");
 const log = @import("core/log.zig");
+const ui = @import("core/ui.zig");
+const xev = @import("xev");
 const server_mod = @import("net/server.zig");
 const storage = @import("storage/s3.zig");
 
@@ -31,28 +33,41 @@ fn installSignals() void {
     std.posix.sigaction(.PIPE, &ign, null);
 }
 
+fn parseStatusCode(raw: []const u8) ?u16 {
+    const line_end = std.mem.indexOf(u8, raw, "\r\n") orelse raw.len;
+    const line = raw[0..line_end];
+    const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse return null;
+    const rest = line[sp1 + 1 ..];
+    const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+    return std.fmt.parseInt(u16, rest[0..sp2], 10) catch null;
+}
+
 fn runDeploy(io: std.Io, args: []const []const u8) !void {
-    const dc = config.parseDeployArgs(args) catch |err| {
-        std.debug.print("eggs deploy: argument error ({s})\n", .{@errorName(err)});
-        config.printUsage();
+    const color = ui.colorEnabled(ui.isStderrTty());
+    var bad_arg: ?[]const u8 = null;
+    const dc = config.parseDeployArgsDiag(args, &bad_arg) catch |err| {
+        ui.printArgError("eggs deploy", err, bad_arg, color);
         std.process.exit(1);
     };
     if (dc.show_help) {
-        config.printUsage();
+        ui.printUsage(color);
         return;
     }
 
     const ep = storage.parseEndpoint(dc.target) catch {
-        std.debug.print("eggs deploy: invalid --target URL '{s}'\n", .{dc.target});
+        ui.printDeployResult(dc.app, dc.target, false, null, "invalid --target URL", color);
         std.process.exit(1);
     };
     if (ep.use_tls) {
-        std.debug.print("eggs deploy: use http:// target (or local tunnel)\n", .{});
+        ui.printDeployResult(dc.app, dc.target, false, null, "use http:// target (or local tunnel)", color);
         std.process.exit(1);
     }
 
     const addr = try std.Io.net.IpAddress.resolve(io, ep.host, ep.port);
-    const stream = try addr.connect(io, .{ .mode = .stream });
+    const stream = addr.connect(io, .{ .mode = .stream }) catch {
+        ui.printDeployResult(dc.app, dc.target, false, null, "could not connect to target", color);
+        std.process.exit(1);
+    };
     defer stream.close(io);
 
     var req_buf: [2048]u8 = undefined;
@@ -85,12 +100,11 @@ fn runDeploy(io: std.Io, args: []const []const u8) !void {
     }
 
     const raw = resp_buf[0..total];
-    if (std.mem.indexOf(u8, raw, "\r\n\r\n")) |sep| {
-        std.debug.print("{s}\n", .{raw[sep + 4 ..]});
-    } else {
-        std.debug.print("{s}\n", .{raw});
-    }
-    if (std.mem.indexOf(u8, raw, " 200 ") == null) {
+    const body = if (std.mem.indexOf(u8, raw, "\r\n\r\n")) |sep| raw[sep + 4 ..] else raw;
+    const status_code = parseStatusCode(raw);
+    const ok = status_code != null and status_code.? == 200;
+    ui.printDeployResult(dc.app, dc.target, ok, status_code, body, color);
+    if (!ok) {
         std.process.exit(1);
     }
 }
@@ -105,30 +119,44 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const cfg = config.parseArgs(args) catch |err| {
-        std.debug.print("eggs: argument error ({s})\n", .{@errorName(err)});
-        config.printUsage();
+    const tty_color = ui.colorEnabled(ui.isStderrTty());
+    var bad_arg: ?[]const u8 = null;
+    const cfg = config.parseArgsDiag(args, &bad_arg) catch |err| {
+        ui.printArgError("eggs", err, bad_arg, tty_color);
         std.process.exit(1);
     };
     if (cfg.show_help) {
-        config.printUsage();
+        ui.printUsage(tty_color);
         return;
     }
 
+    log.configure(cfg.log_format);
     installSignals();
 
     const srv = try server_mod.Server.create(allocator, init.io, cfg, &g_stop);
     defer srv.destroy();
 
-    log.emit(
-        cfg.node_id,
-        "daemon_start",
-        "default",
-        "-",
-        "\"listen\":\"{s}:{d}\",\"idle_ms\":{d},\"backup_ms\":{d}",
-        .{ cfg.host, cfg.port, cfg.idle_timeout_ms, cfg.backup_interval_ms },
-    );
+    if (log.isPretty()) {
+        var banner_buf: [512]u8 = undefined;
+        const banner = ui.formatBanner(&banner_buf, cfg, @tagName(xev.backend), log.isColor());
+        std.debug.print("{s}", .{banner});
+    } else {
+        log.emit(
+            cfg.node_id,
+            "daemon_start",
+            "default",
+            "-",
+            "\"listen\":\"{s}:{d}\",\"idle_ms\":{d},\"backup_ms\":{d}",
+            .{ cfg.host, cfg.port, cfg.idle_timeout_ms, cfg.backup_interval_ms },
+        );
+    }
 
     try srv.run();
-    log.emit(cfg.node_id, "daemon_stop", "default", "-", "", .{});
+    if (log.isPretty()) {
+        var stop_buf: [256]u8 = undefined;
+        const stop_line = ui.formatShutdown(&stop_buf, srv.eggs.spawns_total, srv.eggs.crashes_total, log.isColor());
+        std.debug.print("{s}", .{stop_line});
+    } else {
+        log.emit(cfg.node_id, "daemon_stop", "default", "-", "", .{});
+    }
 }

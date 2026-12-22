@@ -13,7 +13,7 @@
 | **Isolation Boundary** | **Dedicated `ff` OS process** per active Egg slot, running `runtime/egg_boot.js` |
 | **Capability Security** | Fairyfly deny-by-default `--allow-read/write/net/env` + resource caps + Linux `--simple-sandbox` (Landlock + seccomp, default on Linux, disabled by `--no-sandbox`) |
 | **Orphan Prevention** | `FF_WATCH_PARENT=<eggs_pid>` passed in the child environment |
-| **Per-Egg Storage** | Private SQLite database `<egg_dir>/egg.db`, opened with `Database.open`; bootstrapper runs `PRAGMA wal_checkpoint(PASSIVE)` on periodic checkpoint and `PRAGMA wal_checkpoint(TRUNCATE)` + `db.close()` on hibernate |
+| **Per-Egg Storage** | Private SQLite database `<egg_dir>/egg.db`, opened with `Database.open` + `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`; bootstrapper runs `PRAGMA wal_checkpoint(PASSIVE)` on periodic checkpoint and `PRAGMA wal_checkpoint(TRUNCATE)` + `db.close()` on hibernate |
 | **Coordination / Fencing** | Local monotonic epoch `<egg_dir>/lease.txt`; optional remote S3/R2 `lease.json` with `If-None-Match` / `If-Match` CAS and peer owner discovery |
 | **Snapshot Sync** | S3/R2 path-style HTTP/1.1 & HTTPS with optional AWS SigV4 (`lease.json` + `egg.db`; 32 MB snapshot cap) |
 | **Streaming & WebSockets** | Fixed-buffer chunked streaming (request `Content-Length` ≤ 4 MB, arbitrary response size) + bidirectional raw WebSocket tunnel |
@@ -65,7 +65,7 @@ Path resolution: the boot and entry paths are resolved with `realPathFile` if th
 2. **Compile-Time Caps (`src/core/config.zig`)**
    - `MAX_EGGS = 128`, `MAX_CONNS = 128`, `MAX_APPS = 16`, `MAX_ALARMS = 256`, `MAX_EGG_ID_LEN = 64`, `MAX_APP_NAME_LEN = 32`.
    - `READ_BUF_SIZE = 32768`, `WRITE_BUF_SIZE = 65536`, `MAX_REQ_BODY_BYTES = 4 * 1024 * 1024`, `MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024`, `MAX_PATH_BYTES = 1024`, `MAX_ADMIN_TOKEN_LEN = 256`, `MAX_KEEP_ALIVE_REQS = 128`.
-   - Timers: `SWEEP_INTERVAL_MS = 100`, `HATCH_TIMEOUT_MS = 5000`, `HIBERNATE_GRACE_MS = 2000`.
+   - Timers: `SWEEP_INTERVAL_MS = 100` (idle hibernation, backups, alarms), `HATCH_PROBE_INTERVAL_MS = 1` (dedicated `hatch_timer`, active only while an Egg is hatching), `HATCH_TIMEOUT_MS = 5000`, `HIBERNATE_GRACE_MS = 2000`.
 3. **Struct-of-Arrays (SoA) Tables**
    - `src/lifecycle/egg_table.zig`: hot columns `states`, `app_idx`, `ports`, `in_flight`, `pids`, `last_active_ms`, `hatch_started_ms`, `hibernate_started_ms`, `last_backup_ms`, `reload_pending`, `epochs`; cold columns `ids`, `egg_dirs`, `etags`; plus `StaticSlotPool(MAX_EGGS)` and counters.
    - `src/lifecycle/alarm.zig`: hot columns `active`, `app_idx`, `fire_at_ms`; cold columns `ids`; `active_count`, `fired_total`.
@@ -82,7 +82,7 @@ All networking and lifecycle orchestration run on a single-threaded `xev.Loop` (
 ### Backend Selection (`src/core/xev.zig`)
 
 - Build option `-Dio_uring=<bool>` (default `true`) is injected as module `eggcfg.io_uring`.
-- Linux + `io_uring=true` → `libxev.IO_Uring`; Linux + `io_uring=false` → `libxev.Epoll`; non-Linux → the vendored `libxev` module's native backend.
+- Linux + `io_uring=true` → `libxev.IO_Uring`; Linux + `io_uring=false` → `libxev.Epoll`; non-Linux → the `libxev` module's native backend.
 - `Server.create` fails with `IoBackendUnavailable` if `io_uring` is selected and `xev.available()` is false (no automatic epoll fallback).
 
 ### Connection State Machine (`ConnState`)
@@ -126,8 +126,8 @@ reading_upstream ──▶ writing_client ──(upstream EOF)──▶ closing 
 stateDiagram-v2
     [*] --> free
     free --> hatching: "Request or due alarm\nallocate slot + spawnProcess"
-    hatching --> warm: "sweep probeLoopbackPort succeeds\nmarkWarm + wake waiters + pending alarm"
-    hatching --> free: "spawnProcess error (500/409)\nor hatch timeout > 5s (SIGKILL + 504)"
+    hatching --> warm: "pollHatchingEggs probe succeeds\nmarkWarm + wake waiters + pending alarm"
+    hatching --> free: "spawnProcess error (500/409)\ncrash during hatch (502)\nor hatch timeout > 5s (SIGKILL + 504)"
     warm --> hibernating: "in_flight == 0 and\n(idle >= idle_ms or reload_pending)\nor manual POST hibernate"
     hibernating --> free: "reap: exit 0 -> hibernations_total++\n(S3 push + release remote lease)"
     hibernating --> free: "reap: non-clean exit or grace SIGKILL\n-> crashes_total++"
@@ -146,9 +146,11 @@ stateDiagram-v2
    - Any error from this step is caught by `Server`: log `egg_hatch_error`, `clearSlot`, return `409` if `LeaseConflict`, else `500`.
 3. The request connection is parked in `waiting_hatch`; requests for a hatching Egg also join `waiting_hatch`.
 
-### 100 ms Sweep (`Server.onSweepTimer`)
+### Hatch Probe (`hatch_timer`) & 100 ms Sweep (`onSweepTimer`)
 
-Each tick does, in order:
+While any slot is `hatching`, a dedicated 1 ms `hatch_timer` invokes `Server.pollHatchingEggs` (it disarms automatically when no slots are hatching). The 100 ms `onSweepTimer` also calls `pollHatchingEggs` before its periodic work.
+
+`pollHatchingEggs` does:
 
 1. **Reap exited children** (`EggTable.reapExited`): loops `waitpid(-1, WNOHANG)` up to `MAX_EGGS` times. For each tracked PID:
    - Reads `<egg_dir>/alarm.txt` and upserts into `AlarmTable` (if alarms table pointer is provided).
@@ -156,11 +158,15 @@ Each tick does, in order:
    - If slot state was `hibernating` and `WIFEXITED && WEXITSTATUS == 0`: `hibernations_total++`, log `egg_hibernate`; if S3 enabled, push `egg.db` (incrementing `s3_pushes_total` for every attempt reaching upload; logs `s3_push_error` on failure) and update remote `lease.json` with `If-Match` stored ETag (same epoch, `pid: 0`, `released_ms`, `state: "hibernated"`).
    - Otherwise: `crashes_total++`, log `egg_crash`.
    - Clears the slot (back to pool).
-2. **Per-slot state work**:
-   - `hatching`: `probeLoopbackPort` connects to `127.0.0.1:<port>`. Success → `markWarm` (sets `last_active_ms = last_backup_ms = now`), wake all `waiting_hatch` connections (start forwarding), and if `pending_alarm` was set, clear flag, delete `alarm.txt`, send `POST /__eggs/alarm`. Failure and `now - hatch_started_ms > 5000` → clear pending alarm flag, send `SIGKILL`, wake waiters with `504`, clear slot.
+2. **Fail crashed waiters**: any `waiting_hatch` connection whose Egg slot is no longer `hatching` gets `502 {"error":"egg crashed during hatch"}`.
+3. **Probe hatching slots**: `probeLoopbackPort` connects to `127.0.0.1:<port>`. Success → `markWarm` (sets `last_active_ms = last_backup_ms = now`), wake all `waiting_hatch` connections (start forwarding), and if `pending_alarm` was set, clear flag, delete `alarm.txt`, send `POST /__eggs/alarm`. Failure and `now - hatch_started_ms > 5000` → clear pending alarm flag, send `SIGKILL`, wake waiters with `504`, clear slot.
+
+After `pollHatchingEggs`, each 100 ms `onSweepTimer` tick does:
+
+1. **Per-slot maintenance**:
    - `warm`: if `alarm.txt` exists, upsert into `AlarmTable`. If `in_flight == 0` and (`reload_pending` or `now - last_active_ms >= idle_timeout_ms`): transition to `hibernating`, send internal `POST /__eggs/hibernate` (if TCP send fails, `SIGTERM`). Else if S3 enabled and `backup_interval_ms > 0` and `now - last_backup_ms >= backup_interval_ms`: set `last_backup_ms = now` and run periodic backup (`POST /__eggs/checkpoint`, upload `egg.db`).
    - `hibernating`: if `now - hibernate_started_ms > 2000` (`HIBERNATE_GRACE_MS`), send `SIGKILL`; that non-clean exit is counted as a crash on the next reap.
-3. **Fire due alarms**: loop up to 16 pops from `AlarmTable.popDue(nowWallMs())`:
+2. **Fire due alarms**: loop up to 16 pops from `AlarmTable.popDue(nowWallMs())`:
    - Warm → delete `alarm.txt`, update `last_active_ms`, internal `POST /__eggs/alarm`.
    - Hatching → set `pending_alarm`.
    - Hibernating → popped alarm is discarded.
@@ -197,7 +203,7 @@ Flow:
    - `PUT` compact JSON `{"epoch":next,"node":...,"addr":...,"pid":...,"acquired_ms":...,"state":"active"}` with `If-Match: <etag>` if the previous `GET` returned an ETag, otherwise `If-None-Match: *`.
    - On `412`/`409`: re-`GET`; if a peer owns it now → `.owned_by_peer`; otherwise `LeaseConflict`.
 2. **Pre-hatch pull**: `GET egg.db`; `404` → no snapshot; `2xx` → write `<local_db>.tmp`, rename to `egg.db`, return `true`; other statuses → `HttpError`.
-3. **Post-hibernate push**: `pushSnapshot` opens local `egg.db`, rejects `stat.size > 32 MB` with `SnapshotTooLarge`, reads it into an allocator buffer, and `PUT`s it; non-2xx → `HttpError`. Called from reap after clean hibernation and from the periodic backup path.
+3. **Post-hibernate push**: `pushSnapshot` opens local `egg.db` (returning silently if missing), rejects `stat.size > 32 MB` with `SnapshotTooLarge`, reads it into an allocator buffer, and `PUT`s it; non-2xx → `HttpError`. Called from reap after clean hibernation and from the periodic backup path.
 4. **Release remote lease**: `releaseRemoteLease` PUTs `{"epoch":same,"node":self,"addr":...,"pid":0,"released_ms":...,"state":"hibernated"}` with `If-Match: <stored etag>` when etag length > 0. Errors are swallowed.
 
 Signing: all requests send `Host`, `x-amz-date`, `x-amz-content-sha256` (SHA-256 hex of body). When **both** access key and secret key are set, `signSigV4` adds `Authorization: AWS4-HMAC-SHA256 ...` with `SignedHeaders=host;x-amz-content-sha256;x-amz-date`. Conditional headers `If-Match`/`If-None-Match` are sent but not included in the signed header list. TLS uses Zig `std.crypto.tls.Client`; CA bundle rescan + explicit hostname verification unless `--s3-insecure-tls`, which uses `.no_verification`. Response buffering is capped at `MAX_SNAPSHOT_BYTES + 8192`.
@@ -226,43 +232,62 @@ Other methods/paths fall through to `mod.fetch(req, ctx)`. The bootstrapper wrap
 ```text
 eggs/
 ├── ARCHITECTURE.md           # This document
-├── README.md                 # Overview & quickstart
-├── build.zig                 # Zig 0.17.1 build (eggs binary, tests, -Dio_uring)
-├── build.zig.zon             # Package manifest (local vendored libxev)
+├── Makefile                  # build, install, fmt, test, ci, fuzz, cov, doctor
+├── README.md                 # Overview, benchmarks & quickstart
+├── build.zig                 # Zig 0.17.1 build (eggs, fuzz, tests, -Dio_uring, -Dstrip)
+├── build.zig.zon             # Package manifest (fetches libxev via git URL)
 ├── assets/
+│   ├── eggs-logo.png
+│   ├── eggs-mascot.jpg
 │   └── eggs-mascot.png
+├── bench/
+│   └── vs-workerd/           # Reproducible SQLite actor benchmark vs Cloudflare workerd
 ├── docs/
 │   ├── index.md              # Documentation home
 │   ├── getting-started.md    # Build, run, local state, examples
 │   ├── writing-eggs.md       # Module contract, ctx/req, SQLite, WS, alarms, permissions
+│   ├── ai-agents.md          # Multi-agent guide, private SQLite memory, alarms, isolation
 │   ├── api-reference.md      # Routing, /_eggs endpoints, status codes, CLI flags
 │   ├── deployment-and-s3.md  # Reverse proxy, sandbox, S3 leases/snapshots, deploy, tuning
-│   ├── observability.md      # JSONL logs, metrics, stats, live Egg listing
+│   ├── observability.md      # Pretty TTY & JSONL logs, metrics, stats, live Egg listing
 │   └── troubleshooting.md    # Failure modes, stale leases, alarm/deploy caveats
 ├── examples/
 │   ├── counter.js            # Stateful SQLite counter Egg
-│   └── chat.js               # WebSocket + SQLite + alarm + streaming endpoints Egg
+│   ├── chat.js               # WebSocket + SQLite + alarm + streaming endpoints Egg
+│   └── kanban/               # Real-time multi-tenant Kanban workspace example
 ├── runtime/
-│   └── egg_boot.js           # Fairyfly bootstrapper (SQLite + WS + alarms + hibernate)
+│   └── egg_boot.js           # Fairyfly bootstrapper (SQLite WAL + WS + alarms + hibernate)
 ├── src/
 │   ├── main.zig              # Daemon entrypoint, signal handlers, `eggs deploy` CLI
-│   ├── unit_tests.zig        # Test root importing source files
+│   ├── unit_tests.zig        # Unit test root importing source files
+│   ├── fuzz_tests.zig        # Deterministic seed-driven fuzzer runner
+│   ├── testing/
+│   │   └── fuzz.zig          # Fuzzing helpers / PRNG harness
 │   ├── core/
-│   │   ├── config.zig        # Caps, CLI/deploy arg parsing, usage text
-│   │   ├── log.zig           # Stack-buffered JSONL event logger (stderr)
+│   │   ├── config.zig        # Caps, CLI/deploy arg parsing
+│   │   ├── config_fuzz.zig   # Config parser fuzzer
+│   │   ├── counting_allocator.zig # Allocation-counting test allocator
+│   │   ├── log.zig           # Stack-buffered JSONL / pretty TTY event logger (stderr)
 │   │   ├── pool.zig          # StaticSlotPool(N)
+│   │   ├── pool_fuzz.zig     # Slot pool fuzzer
+│   │   ├── ui.zig            # Banner, pretty logs, usage text, arg/deploy formatting
 │   │   └── xev.zig           # libxev backend selection shim
 │   ├── net/
 │   │   ├── http.zig          # HTTP parser, router, WebSocket detector, request rewriting
-│   │   └── server.zig        # Event loop, connection state machine, streaming, WS tunnel, sweep, deploy, alarms, backups
+│   │   ├── http_fuzz.zig     # HTTP parser/router fuzzer
+│   │   └── server.zig        # Event loop, connection state machine, streaming, WS tunnel, hatch/sweep timers, deploy, alarms, backups
 │   ├── lifecycle/
 │   │   ├── egg_table.zig     # SoA EggTable, ff spawn, leases, reap/crash/hibernate handling
-│   │   └── alarm.zig         # SoA AlarmTable + alarm.txt read/write/delete
+│   │   ├── egg_table_fuzz.zig # EggTable lifecycle fuzzer
+│   │   ├── alarm.zig         # SoA AlarmTable + alarm.txt read/write/delete
+│   │   └── alarm_fuzz.zig    # AlarmTable fuzzer
 │   └── storage/
 │       ├── lease.zig         # Egg directory layout & local epoch lease
-│       └── s3.zig            # S3/R2 endpoint parse, SigV4, CAS lease, peer check, snapshot pull/push
-└── vendor/
-    └── libxev/               # Vendored libxev dependency (includes its own README)
+│       ├── s3.zig            # S3/R2 endpoint parse, SigV4, CAS lease, peer check, snapshot pull/push
+│       └── s3_fuzz.zig       # S3 parser/lease fuzzer
+└── test/
+    ├── daemon.test.sh        # Daemon integration tests
+    └── run.sh                # Integration test runner
 ```
 
-Unit tests are embedded in source files and imported by `src/unit_tests.zig` (`src/core/pool.zig`, `src/core/config.zig`, `src/net/http.zig`, `src/storage/lease.zig`, `src/storage/s3.zig`, `src/lifecycle/alarm.zig`, `src/lifecycle/egg_table.zig`).
+Unit tests are embedded in source files and imported by `src/unit_tests.zig` (`core/counting_allocator.zig`, `core/pool.zig`, `core/config.zig`, `core/ui.zig`, `net/http.zig`, `storage/lease.zig`, `storage/s3.zig`, `lifecycle/alarm.zig`, `lifecycle/egg_table.zig`).

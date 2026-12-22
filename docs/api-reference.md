@@ -45,7 +45,7 @@ When `--admin-token <secret>` is set, these routes require `Authorization: Beare
 - `/_eggs/alarm/*`
 - `/_eggs/apps/*/alarm/*`
 
-`GET /_eggs/health`, Egg routes, and unmatched/unknown routes do not require the token. Missing or wrong credentials return `401` with `{"error":"unauthorized"}`. The bearer scheme prefix is case-insensitive; the token bytes are compared directly.
+`GET /_eggs/health`, Egg routes, and unmatched/unknown routes do not require the token. Missing or wrong credentials return `401` with `{"error":"unauthorized"}`. The bearer scheme prefix is case-insensitive; after checking length, token bytes are compared with a constant-time XOR loop.
 
 ### Endpoints
 
@@ -90,8 +90,8 @@ Returns all of these fields:
 
 - `requests_total` increments after a request head parses successfully (including auth failures, `404`s, and control requests; parse errors do not increment it).
 - `s3_pulls_total` increments when a remote snapshot was found and written locally.
-- `s3_pushes_total` increments for each post-hibernate push attempt that reaches the upload call, including failed pushes.
-- `s3_backups_total` increments only after a periodic backup upload succeeds.
+- `s3_pushes_total` increments for each post-hibernate push attempt that reaches the upload call, including failed pushes (and when `egg.db` does not exist locally, since `pushSnapshot` returns silently).
+- `s3_backups_total` increments whenever `backupEgg`'s `pushSnapshot` call returns without error (including a silent no-op if `egg.db` does not exist locally).
 
 #### `GET /_eggs/metrics`
 
@@ -180,7 +180,7 @@ All error responses are JSON of the form `{"error":"<message>"}`.
 | `413 Payload Too Large` | Request `Content-Length` exceeds 4 MB; rewritten request head/body exceeds the 64 KB forward buffer |
 | `431 Request Header Fields Too Large` | Request head is still incomplete when the 32 KB read buffer fills |
 | `500 Internal Server Error` | Egg hatch failed for a non-lease reason (directory/process/lease/S3 error), invalid loopback address, or fixed response/metrics buffer overflow |
-| `502 Bad Gateway` | Peer resolve/socket init failed; upstream connect/socket/init/write/body-write/read failed; or upstream returned an empty response |
+| `502 Bad Gateway` | Peer resolve/socket init failed; upstream connect/socket/init/write/body-write/read failed; Egg crashed during hatch (`egg crashed during hatch`); or upstream returned an empty response |
 | `503 Service Unavailable` | Targeted Egg is currently `hibernating` (retry shortly), `MAX_EGGS` capacity reached, alarm table full, or deploy reached `MAX_APPS` |
 | `504 Gateway Timeout` | Egg did not bind its loopback port within `HATCH_TIMEOUT_MS` (5000 ms); waiting connections receive `504` |
 | `508 Loop Detected` | A request already carrying `X-Eggs-Forwarded: 1` discovers that another node owns the remote lease |
@@ -191,7 +191,7 @@ Note: a request to an Egg in `hatching` state waits (up to the hatch timeout) ra
 
 ## CLI Flags (`eggs`)
 
-Value flags accept both `--flag value` and `--flag=value`. Boolean flags must be written exactly as shown (without a value). Unknown flags or missing values print an argument error and usage, then exit `1`.
+Value flags accept both `--flag value` and `--flag=value`. Boolean flags must be written exactly as shown (without a value). Unknown flags or missing values print a short `error:` line with a `hint: run 'eggs --help' ...` message, then exit `1`.
 
 | Flag | Default | Parsing / Behavior |
 |---|---|---|
@@ -222,6 +222,7 @@ Value flags accept both `--flag value` and `--flag=value`. Boolean flags must be
 | `--node-id <id>` | `node-1` | Node identifier; valid name, 1..64 chars `[a-zA-Z0-9_-]` |
 | `--advertise-addr <host:port>` | `<host>:<port>` | Peer-reachable address stored in remote leases; must be non-empty |
 | `--admin-token <secret>` | *(none)* | Requires `Authorization: Bearer <secret>` on protected control routes; length 1..256 |
+| `--log-format <mode>` | `auto` | Output format on `stderr`: `auto` (pretty on TTY, JSONL when piped), `pretty`, or `json` |
 | `-h, --help` | — | Prints usage and exits immediately (remaining args are ignored) |
 
 ## CLI Flags (`eggs deploy`)
@@ -236,4 +237,4 @@ Value flags accept both `--flag value` and `--flag=value`. Boolean flags must be
 | `--token <secret>` | *(none)* | Optional Bearer token; length 1..256 |
 | `-h, --help` | — | Prints usage and exits |
 
-The deploy CLI sends `POST /_eggs/deploy?app=<app>&entry=<entry> HTTP/1.1` without URL-encoding, prints the response body, and exits `1` unless the raw response contains `" 200 "`. It only accepts plain `http://` targets.
+The deploy CLI sends `POST /_eggs/deploy?app=<app>&entry=<entry> HTTP/1.1` without URL-encoding and parses the HTTP status code numerically. On `200`, it prints `✓ deployed '<app>' → <target>` (not the response body) and exits `0`. On `401`, it prints `✗ deploy failed (401): unauthorized — pass --token <secret>`. On other errors, it prints the status (if any) and trimmed response body, then exits `1`. It only accepts plain `http://` targets.

@@ -14,6 +14,7 @@ if (!eggId || !eggPort || !eggDbPath || !eggEntry || !eggDir) {
 }
 
 const db = Database.open(eggDbPath);
+db.execNoArgs("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 const imported = await import(eggEntry);
 const mod = imported.default ?? imported;
 

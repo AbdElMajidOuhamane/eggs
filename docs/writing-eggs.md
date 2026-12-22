@@ -77,7 +77,14 @@ The hook, checkpoint, and `db.close()` are inside the same `try/catch`. If `onHi
 
 ### SQLite (`ctx.db`)
 
-`eggs` opens `egg.db` with `Database.open(eggDbPath)`. It does **not** issue a `PRAGMA journal_mode=...` statement itself. The checkpoint behavior in the bootstrapper is:
+`runtime/egg_boot.js` opens `egg.db` and configures WAL mode immediately at boot:
+
+```js
+const db = Database.open(eggDbPath);
+db.execNoArgs("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+```
+
+The checkpoint behavior in the bootstrapper is:
 
 - Periodic checkpoint endpoint `/__eggs/checkpoint`: `PRAGMA wal_checkpoint(PASSIVE)`.
 - Hibernation: `PRAGMA wal_checkpoint(TRUNCATE)` followed by `db.close()`.

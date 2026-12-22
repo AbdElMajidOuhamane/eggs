@@ -1,0 +1,80 @@
+Proprietary Software License
+============================
+
+Copyright (c) 2026 AbdElMajid Ouhamane. All Rights Reserved.
+
+This software ("Software"), including its source code, compiled binaries,
+documentation, and associated files, is the proprietary and confidential
+property of AbdElMajid Ouhamane ("Licensor").
+
+1. Ownership
+------------
+The Licensor retains all right, title, and interest in and to the Software,
+including all intellectual property rights therein. No title or ownership
+of the Software is transferred to You.
+
+2. Limited License
+------------------
+Subject to Your strict compliance with the terms of this License, Licensor
+grants You a limited, non-exclusive, non-transferable, non-sublicensable,
+revocable license solely to execute unmodified binary distributions of the
+Software that You have been expressly authorized by Licensor to obtain.
+
+No rights are granted to copy, modify, adapt, translate, distribute,
+publicly display, publish, sell, rent, lease, lend, sublicense, or create
+derivative works of the Software, in whole or in part, without the prior
+express written consent of Licensor.
+
+3. Restrictions (No Reverse Engineering)
+----------------------------------------
+You shall not, and shall not permit any third party to, directly or
+indirectly:
+
+(a) reverse engineer, decompile, disassemble, decrypt, decode, or
+    otherwise attempt to derive, reconstruct, or discover the source code,
+    underlying ideas, algorithms, file formats, protocols, or internal
+    structure of the Software or any binary form thereof, except and only
+    to the extent that such restriction is expressly prohibited by
+    mandatory applicable law;
+
+(b) strip, bypass, disable, or circumvent any obfuscation, stripping,
+    access control, or security mechanism in the Software;
+
+(c) remove, alter, or obscure any copyright, trademark, or proprietary
+    notices contained in or on the Software; or
+
+(d) use the Software to build a competing product or service, or for
+    benchmarking or competitive analysis without prior written consent.
+
+4. Third-Party Components
+-------------------------
+The Software may incorporate or link against third-party open-source
+components (such as libxev), which remain subject to their own respective
+licenses. Nothing in this License limits Your rights under, or grants You
+rights that supersede, the terms of any applicable third-party license with
+respect to those third-party components alone.
+
+5. Termination
+--------------
+This License and all rights granted hereunder terminate automatically and
+without notice if You breach any term of this License. Upon termination,
+You must immediately cease all use of the Software and destroy all copies
+in Your possession or control.
+
+6. Disclaimer of Warranty
+-------------------------
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND
+NON-INFRINGEMENT.
+
+7. Limitation of Liability
+--------------------------
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL
+LICENSOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THE SOFTWARE, EVEN IF
+ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

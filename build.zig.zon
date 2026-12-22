@@ -5,15 +5,16 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .libxev = .{
-            .path = "vendor/libxev",
+            .url = "git+https://github.com/AbdElMajidOuhamane/libxev.git#c9318e966ec9548c870ec53bb61532e30217d96d",
+            .hash = "libxev-0.0.0-86vtc0kQFADdCBL3N4J5Gcd1nNxXY0zh5s0UwuAugjGh",
         },
     },
     .paths = .{
+        "LICENSE",
         "build.zig",
         "build.zig.zon",
         "src",
         "runtime",
         "examples",
-        "vendor",
     },
 }

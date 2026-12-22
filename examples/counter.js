@@ -6,12 +6,14 @@ let initialized = false;
 function ensureSchema(db) {
   if (initialized) return;
   db.execNoArgs(`
+    BEGIN;
     CREATE TABLE IF NOT EXISTS kv (
       key TEXT PRIMARY KEY,
       val INTEGER NOT NULL
-    )
+    );
+    INSERT OR IGNORE INTO kv (key, val) VALUES ('count', 0);
+    COMMIT;
   `);
-  db.execNoArgs(`INSERT OR IGNORE INTO kv (key, val) VALUES ('count', 0)`);
   initialized = true;
 }
 

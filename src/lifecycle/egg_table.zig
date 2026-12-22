@@ -466,12 +466,16 @@ pub const EggTable = struct {
 };
 
 fn resolvePath(io: std.Io, path: []const u8, out: *[config.MAX_PATH_BYTES]u8) []const u8 {
-    const n = std.Io.Dir.cwd().realPathFile(io, path, out) catch {
-        const len = @min(path.len, out.len);
-        @memcpy(out[0..len], path[0..len]);
-        return out[0..len];
-    };
-    return out[0..n];
+    var tmp: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (std.Io.Dir.cwd().realPathFile(io, path, &tmp)) |n| {
+        if (n <= out.len) {
+            @memcpy(out[0..n], tmp[0..n]);
+            return out[0..n];
+        }
+    } else |_| {}
+    const len = @min(path.len, out.len);
+    @memcpy(out[0..len], path[0..len]);
+    return out[0..len];
 }
 
 test "EggTable multi-app allocate, warm, hibernate, clear" {

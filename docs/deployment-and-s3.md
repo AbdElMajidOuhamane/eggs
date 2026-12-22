@@ -40,9 +40,9 @@ If `--admin-token` is set, `/_eggs/stats`, `/_eggs/metrics`, `/_eggs/list`, `/_e
 
 On Linux, `eggs` passes Fairyfly's `--simple-sandbox` by default (Landlock LSM + seccomp-bpf). `--no-sandbox` disables it. On non-Linux hosts, `--simple-sandbox` is never passed.
 
-- **Docker**: Docker's default seccomp profile can block `io_uring_setup`. Either run the container with `--security-opt seccomp=unconfined` or rebuild `eggs` with `-Dio_uring=false` to select the `libxev` epoll backend. `-Dio_uring` is an `eggs` build option, not an `ff` option. If `eggs` was built for `io_uring` and the kernel/sandbox rejects it, `Server.create` prints `eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll` and exits with an error rather than falling back.
+- **Docker**: Docker's default seccomp profile can block `io_uring_setup`. Either run the container with `--security-opt seccomp=bench/vs-workerd/seccomp-iouring.json` (recommended — keeps default-deny seccomp active while allowing `io_uring` + Landlock), or rebuild `eggs` with `-Dio_uring=false` to select the `libxev` epoll backend. `-Dio_uring` is an `eggs` build option, not an `ff` option. If `eggs` was built for `io_uring` and the kernel/sandbox rejects it, `Server.create` prints `eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll` and exits with an error rather than falling back.
 - **macOS / Dev**: `--simple-sandbox` is omitted automatically. Fairyfly's permission flags (`--allow-read`, `--allow-write`, `--allow-net`, `--allow-env`) and resource caps (`--max-heap`, `--max-stack`, `--cpu-budget`, `--max-log-bytes`, `--max-connections`) are still passed.
-- **Other limits from `eggs`**: the daemon enforces a 5-second hatch timeout (`HATCH_TIMEOUT_MS`), a 2-second hibernation grace period (`HIBERNATE_GRACE_MS`) before sending `SIGKILL`, and a 100 ms sweep timer (`SWEEP_INTERVAL_MS`).
+- **Other limits from `eggs`**: the daemon enforces a 5-second hatch timeout (`HATCH_TIMEOUT_MS`), a 1 ms hatch readiness probe (`HATCH_PROBE_INTERVAL_MS`), a 2-second hibernation grace period (`HIBERNATE_GRACE_MS`) before sending `SIGKILL`, and a 100 ms sweep timer (`SWEEP_INTERVAL_MS`).
 
 ---
 
@@ -129,7 +129,7 @@ Periodic backups run only when S3 is enabled and `--backup-ms > 0`. For each `wa
 1. The daemon updates `last_backup_ms` and sends `POST /__eggs/checkpoint` (fire-and-forget).
 2. The bootstrapper runs `PRAGMA wal_checkpoint(PASSIVE)` and responds.
 3. The daemon immediately uploads `egg.db` with `PUT`.
-4. On upload success, `s3_backups_total` increments and `s3_backup` is logged. On failure, `s3_backup_error` is logged.
+4. If `pushSnapshot` returns without error (including a silent no-op if `egg.db` does not exist locally), `s3_backups_total` increments and `s3_backup` is logged. On error, `s3_backup_error` is logged.
 
 Because the upload is of `egg.db` only and `PASSIVE` does not guarantee the WAL is fully merged/truncated, this is a best-effort periodic snapshot rather than a full WAL archive.
 

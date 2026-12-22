@@ -17,6 +17,7 @@ pub const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 pub const HATCH_TIMEOUT_MS: i64 = 5000;
 pub const HIBERNATE_GRACE_MS: i64 = 2000;
 pub const SWEEP_INTERVAL_MS: u64 = 100;
+pub const HATCH_PROBE_INTERVAL_MS: u64 = 1;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_ENV_VAL_BYTES: usize = 1024;
 pub const MAX_ADMIN_TOKEN_LEN: usize = 256;
@@ -35,9 +36,12 @@ comptime {
     assert(HATCH_TIMEOUT_MS > 0);
     assert(HIBERNATE_GRACE_MS > 0);
     assert(SWEEP_INTERVAL_MS > 0);
+    assert(HATCH_PROBE_INTERVAL_MS > 0 and HATCH_PROBE_INTERVAL_MS <= SWEEP_INTERVAL_MS);
     assert(MAX_ADMIN_TOKEN_LEN > 0 and MAX_ADMIN_TOKEN_LEN <= 1024);
     assert(MAX_KEEP_ALIVE_REQS > 0);
 }
+
+pub const LogFormat = enum { auto, pretty, json };
 
 pub const AppSpec = struct {
     name: []const u8 = "",
@@ -77,6 +81,7 @@ pub const Config = struct {
     node_id: []const u8 = "node-1",
     advertise_addr: ?[]const u8 = null,
     admin_token: ?[]const u8 = null,
+    log_format: LogFormat = .auto,
 
     pub fn initDefaultApp(self: *Config) void {
         self.apps[0] = .{
@@ -134,12 +139,19 @@ pub fn isValidName(name: []const u8, max_len: usize) bool {
 }
 
 pub fn parseArgs(args: []const []const u8) ParseError!Config {
+    var unused: ?[]const u8 = null;
+    return parseArgsDiag(args, &unused);
+}
+
+pub fn parseArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseError!Config {
     var cfg: Config = .{};
     cfg.initDefaultApp();
+    err_arg_out.* = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        err_arg_out.* = arg;
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             cfg.show_help = true;
             return cfg;
@@ -225,20 +237,30 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
         } else if (matchValueFlag(arg, args, &i, "--admin-token")) |val| {
             if (val.len == 0 or val.len > MAX_ADMIN_TOKEN_LEN) return ParseError.InvalidValue;
             cfg.admin_token = val;
+        } else if (matchValueFlag(arg, args, &i, "--log-format")) |val| {
+            cfg.log_format = std.meta.stringToEnum(LogFormat, val) orelse return ParseError.InvalidValue;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return ParseError.UnknownFlag;
         } else {
             return ParseError.UnknownFlag;
         }
     }
+    err_arg_out.* = null;
     return cfg;
 }
 
 pub fn parseDeployArgs(args: []const []const u8) ParseError!DeployConfig {
+    var unused: ?[]const u8 = null;
+    return parseDeployArgsDiag(args, &unused);
+}
+
+pub fn parseDeployArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseError!DeployConfig {
     var dc: DeployConfig = .{};
+    err_arg_out.* = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        err_arg_out.* = arg;
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             dc.show_help = true;
             return dc;
@@ -258,7 +280,11 @@ pub fn parseDeployArgs(args: []const []const u8) ParseError!DeployConfig {
             return ParseError.UnknownFlag;
         }
     }
-    if (!dc.show_help and dc.entry.len == 0) return ParseError.MissingValue;
+    if (!dc.show_help and dc.entry.len == 0) {
+        err_arg_out.* = "--entry";
+        return ParseError.MissingValue;
+    }
+    err_arg_out.* = null;
     return dc;
 }
 
@@ -277,48 +303,6 @@ fn matchValueFlag(
         return arg[name.len + 1 ..];
     }
     return null;
-}
-
-pub fn printUsage() void {
-    const text =
-        \\eggs - Fairyfly stateful-cell daemon (celld architecture, QuickJS-ng process isolation)
-        \\
-        \\Usage:
-        \\  eggs [options]
-        \\  eggs deploy --target <url> --app <name> --entry <path> [--token <secret>]
-        \\
-        \\Options:
-        \\  --host <ip>               Bind address (default: 127.0.0.1)
-        \\  --port <n>                Listen port (default: 8787)
-        \\  --base-port <n>           Starting loopback port for egg processes (default: 19000)
-        \\  --data-dir <path>         State directory for per-egg SQLite & leases (default: .eggs-data)
-        \\  --entry <path>            Default app JS/TS module path (default: examples/counter.js)
-        \\  --app <name>=<path>       Register additional app bundle (repeatable, up to 16)
-        \\  --boot-js <path>          Fairyfly bootstrapper script (default: runtime/egg_boot.js)
-        \\  --ff-bin <path>           Path to Fairyfly binary (default: ff)
-        \\  --idle-ms <ms>            Idle hibernation timeout in ms (default: 30000)
-        \\  --backup-ms <ms>          Periodic S3 WAL backup interval in ms (default: 0 = hibernate-only)
-        \\  --max-heap <size>         Per-egg QuickJS heap cap (default: 32MB)
-        \\  --max-stack <size>        Per-egg JS stack cap (default: 1MB)
-        \\  --cpu-budget <ms>         Per-egg sync CPU budget in ms (default: 500)
-        \\  --max-log-bytes <size>    Per-egg console.* byte cap (default: 1MB)
-        \\  --max-connections <n>     Per-egg HTTP connection cap (default: 64)
-        \\  --allow-net <scopes>      Extra outbound --allow-net scopes for eggs
-        \\  --deny-private-net        Pass --deny-private-net to egg processes
-        \\  --no-sandbox              Disable Linux --simple-sandbox
-        \\  --s3-endpoint <url>       S3/R2 endpoint URL (http:// or https://)
-        \\  --s3-bucket <name>        S3/R2 bucket for snapshots & conditional leases
-        \\  --s3-region <region>      S3/R2 region (default: us-east-1)
-        \\  --s3-access-key <key>     S3/R2 access key ID
-        \\  --s3-secret-key <secret>  S3/R2 secret access key
-        \\  --s3-insecure-tls         Skip TLS cert verification for self-signed S3 endpoints
-        \\  --node-id <id>            Node identifier for lease ownership (default: node-1)
-        \\  --advertise-addr <h:p>    Peer-reachable host:port for cross-node forwarding
-        \\  --admin-token <secret>    Require Authorization: Bearer <secret> on /_eggs/* routes
-        \\  -h, --help                Show this help
-        \\
-    ;
-    std.debug.print("{s}", .{text});
 }
 
 test "parseArgs backup, advertise-addr, and deploy" {

@@ -23,7 +23,6 @@ pub fn StaticSlotPool(comptime N: usize) type {
         in_use: [WORDS]u64 = @splat(0),
 
         pub fn init(self: *Self) void {
-            if (self.inited) return;
             for (0..N) |i| {
                 // Push in reverse order so slot 0 is acquired first.
                 self.free[i] = @intCast(N - 1 - i);

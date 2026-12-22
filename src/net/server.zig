@@ -73,6 +73,9 @@ pub const Server = struct {
     accept_comp: xev.Completion = .{},
     sweep_timer: xev.Timer,
     sweep_comp: xev.Completion = .{},
+    hatch_timer: xev.Timer,
+    hatch_comp: xev.Completion = .{},
+    hatch_timer_active: bool = false,
 
     eggs: egg_table.EggTable = undefined,
     alarms: alarm_mod.AlarmTable = undefined,
@@ -134,11 +137,15 @@ pub const Server = struct {
         try self.listen_tcp.listen(128);
 
         self.sweep_timer = try xev.Timer.init();
+        errdefer self.sweep_timer.deinit();
+        self.hatch_timer = try xev.Timer.init();
+        self.hatch_timer_active = false;
         return self;
     }
 
     pub fn destroy(self: *Server) void {
         self.eggs.terminateAll(self.io, self.cfg, self.allocator);
+        self.hatch_timer.deinit();
         self.sweep_timer.deinit();
         self.loop.deinit();
         self.allocator.destroy(self);
@@ -612,6 +619,7 @@ pub const Server = struct {
             .spawned => {
                 conn.egg_idx = idx;
                 self.conn_states[conn.idx] = .waiting_hatch;
+                self.scheduleHatchProbe();
             },
             .owned_by_peer => |peer| {
                 self.eggs.clearSlot(idx);
@@ -1337,6 +1345,80 @@ pub const Server = struct {
         self.conn_pool.release(conn.idx);
     }
 
+    fn scheduleHatchProbe(self: *Server) void {
+        if (self.hatch_timer_active or self.stop_flag.load(.acquire)) return;
+        self.hatch_timer_active = true;
+        self.hatch_timer.run(
+            &self.loop,
+            &self.hatch_comp,
+            config.HATCH_PROBE_INTERVAL_MS,
+            Server,
+            self,
+            onHatchTimer,
+        );
+    }
+
+    fn pollHatchingEggs(self: *Server, now_ms: i64) bool {
+        self.eggs.reapExited(self.io, self.cfg, self.allocator, now_ms, &self.alarms);
+
+        // Fail any connections waiting on an egg that crashed during hatch and was just reaped.
+        for (0..config.MAX_EGGS) |i| {
+            if (self.eggs.states[i] == .free) {
+                self.pending_alarm[i] = false;
+            }
+        }
+        for (0..config.MAX_CONNS) |i| {
+            if (self.conn_states[i] != .waiting_hatch) continue;
+            const egg_idx = self.conns[i].egg_idx;
+            if (egg_idx >= config.MAX_EGGS or self.eggs.states[egg_idx] != .hatching) {
+                self.conns[i].egg_idx = NO_EGG;
+                self.sendErrorResponse(&self.conns[i], 502, "Bad Gateway", "egg crashed during hatch");
+            }
+        }
+
+        var any_hatching = false;
+        for (0..config.MAX_EGGS) |i| {
+            const egg_idx: u16 = @intCast(i);
+            if (self.eggs.states[egg_idx] != .hatching) continue;
+            if (probeLoopbackPort(self.io, self.eggs.ports[egg_idx])) {
+                self.eggs.markWarm(egg_idx, now_ms);
+                self.wakeWaitingConns(egg_idx, true);
+                if (self.pending_alarm[egg_idx]) {
+                    self.pending_alarm[egg_idx] = false;
+                    alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
+                    _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/alarm");
+                }
+            } else if (now_ms - self.eggs.hatch_started_ms[egg_idx] > config.HATCH_TIMEOUT_MS) {
+                self.pending_alarm[egg_idx] = false;
+                self.eggs.killSlot(egg_idx, .KILL);
+                self.wakeWaitingConns(egg_idx, false);
+                self.eggs.clearSlot(egg_idx);
+            } else {
+                any_hatching = true;
+            }
+        }
+        return any_hatching;
+    }
+
+    fn onHatchTimer(
+        ud: ?*Server,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        r: xev.Timer.RunError!void,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        _ = r catch {};
+        const self = ud.?;
+        assert(self.hatch_timer_active);
+        self.hatch_timer_active = false;
+        if (self.stop_flag.load(.acquire)) return .disarm;
+        if (self.pollHatchingEggs(egg_table.nowMs())) {
+            self.scheduleHatchProbe();
+        }
+        return .disarm;
+    }
+
     fn onSweepTimer(
         ud: ?*Server,
         loop: *xev.Loop,
@@ -1352,29 +1434,15 @@ pub const Server = struct {
         }
 
         const now_ms = egg_table.nowMs();
-        self.eggs.reapExited(self.io, self.cfg, self.allocator, now_ms, &self.alarms);
+        if (self.pollHatchingEggs(now_ms)) {
+            self.scheduleHatchProbe();
+        }
 
-        // 1. Check active eggs: readiness, idle hibernation, periodic WAL backup, alarms, grace timeout.
+        // 1. Check active eggs: idle hibernation, periodic WAL backup, alarms, grace timeout.
         for (0..config.MAX_EGGS) |i| {
             const egg_idx: u16 = @intCast(i);
             switch (self.eggs.states[egg_idx]) {
-                .free => {},
-                .hatching => {
-                    if (probeLoopbackPort(self.io, self.eggs.ports[egg_idx])) {
-                        self.eggs.markWarm(egg_idx, now_ms);
-                        self.wakeWaitingConns(egg_idx, true);
-                        if (self.pending_alarm[egg_idx]) {
-                            self.pending_alarm[egg_idx] = false;
-                            alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
-                            _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/alarm");
-                        }
-                    } else if (now_ms - self.eggs.hatch_started_ms[egg_idx] > config.HATCH_TIMEOUT_MS) {
-                        self.pending_alarm[egg_idx] = false;
-                        self.eggs.killSlot(egg_idx, .KILL);
-                        self.wakeWaitingConns(egg_idx, false);
-                        self.eggs.clearSlot(egg_idx);
-                    }
-                },
+                .free, .hatching => {},
                 .warm => {
                     if (alarm_mod.readAlarmFile(self.io, self.eggs.getEggDir(egg_idx))) |fire_at| {
                         self.alarms.set(self.eggs.app_idx[egg_idx], self.eggs.getId(egg_idx), fire_at) catch {};
@@ -1427,7 +1495,10 @@ pub const Server = struct {
                     continue;
                 };
                 switch (outcome) {
-                    .spawned => self.pending_alarm[egg_idx] = true,
+                    .spawned => {
+                        self.pending_alarm[egg_idx] = true;
+                        self.scheduleHatchProbe();
+                    },
                     .owned_by_peer => self.eggs.clearSlot(egg_idx),
                 }
             }
@@ -1470,6 +1541,7 @@ pub const Server = struct {
             if (ready) {
                 self.startEggForward(conn);
             } else {
+                conn.egg_idx = NO_EGG;
                 self.sendErrorResponse(conn, 504, "Gateway Timeout", "egg failed to hatch in time");
             }
         }

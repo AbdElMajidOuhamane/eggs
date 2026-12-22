@@ -1,60 +1,73 @@
 <div align="center">
 
-<img src="assets/eggs-mascot.png" alt="Eggs mascot" width="160" />
+<img src="assets/eggs-mascot.jpg" alt="Eggs mascot" width="200" />
+<br />
+<img src="assets/eggs-logo.png" alt="EGGS" width="220" />
 
-<h1>eggs</h1>
+<p><strong>Self-hosted Durable Objects in a &lt; 1 MB Zig binary — built for stateful apps &amp; AI agents on <a href="https://www.fairyfly.dev/">Fairyfly (<code>ff</code>)</a>.</strong></p>
 
-<p><strong>A single-binary Zig + <code>libxev</code> stateful actor daemon built for the <a href="https://www.fairyfly.dev/">Fairyfly (<code>ff</code>)</a> runtime.</strong></p>
+<p>
+  <a href="docs/index.md">Documentation</a> ·
+  <a href="docs/getting-started.md">Quickstart</a> ·
+  <a href="docs/ai-agents.md">AI Agents</a> ·
+  <a href="bench/vs-workerd/README.md">Benchmarks</a> ·
+  <a href="ARCHITECTURE.md">Architecture</a> ·
+  <a href="LICENSE">License</a>
+</p>
 
 </div>
 
 ---
 
-Instead of V8 isolates, `eggs` isolates each stateful Egg in its own **Fairyfly OS process** with deny-by-default permissions, resource caps, Linux Landlock/seccomp (`--simple-sandbox`), `FF_WATCH_PARENT` orphan cleanup, per-egg SQLite persistence, fixed-buffer HTTP streaming, WebSocket tunneling, durable alarms, multi-app routing, optional S3/R2 lease + snapshot sync, periodic checkpoint backups, cross-node forwarding, rolling deploys, JSONL logs, and Prometheus metrics.
+## What is `eggs`?
 
-## What `eggs` Does
+`eggs` is a single-binary Zig + `libxev` stateful actor daemon. You write a standard JavaScript/TypeScript handler (`export default { fetch(req, ctx) }`), and `eggs` turns every entity ID — a user, chat room, tenant, workflow, or AI agent — into an **isolated, persistent, scale-to-zero process**:
 
-`eggs` turns a Fairyfly (`ff`) JavaScript/TypeScript handler into **on-demand, isolated, stateful micro-instances** — one per app + entity ID (such as a user, tenant, chat room, AI session, or workflow):
+- **Process-level isolation**: Each active Egg runs in its own `ff` (QuickJS-ng) OS process with deny-by-default `--allow-read/write/net/env`, heap/stack/CPU/log/connection caps, `FF_WATCH_PARENT` orphan cleanup, and Linux Landlock + seccomp-bpf (`--simple-sandbox`).
+- **Private SQLite per Egg**: Every Egg gets its own `<egg_dir>/egg.db` (WAL + `synchronous=NORMAL`) that survives hibernation and syncs to S3/R2 when configured.
+- **Fast hatch & scale-to-zero**: Cold Eggs hatch on demand with a 1 ms readiness probe (`hatch_timer`), then hibernate cleanly (`onHibernate` + `PRAGMA wal_checkpoint(TRUNCATE)`) to **0 MiB RAM** when idle.
+- **HTTP, streaming, WebSockets & alarms**: Fixed-buffer HTTP/1.1 streaming, bidirectional WebSocket tunneling, and durable wake-up alarms (`ctx.setAlarm` / `onAlarm`).
+- **Cluster-ready**: Optional S3/R2 conditional leases (`If-None-Match` / `If-Match`), periodic backups, transparent peer forwarding, rolling `eggs deploy`, Prometheus metrics, and TTY-aware pretty/JSONL logs.
 
-1. **Routes by ID**: Requests to `/eggs/<id>/...`, `/apps/<app>/eggs/<id>/...`, or any path with `X-Egg-Id: <id>` (optional `X-Egg-App`) are routed to that specific Egg. Path routes rewrite the forwarded target to the suffix after `<id>` and add `X-Egg-Id`; header routes keep the original target.
-2. **Hatches on demand**: If the Egg is not running, `eggs` creates its private state directory (`<data_dir>/eggs/<id>/` or `<data_dir>/apps/<app>/eggs/<id>/`), optionally acquires a remote CAS lease and pulls `egg.db`, spawns a dedicated `ff` process with `runtime/egg_boot.js` and deny-by-default read/write/net/env permissions, caps, and Linux sandboxing, then writes a local monotonic `lease.txt`. It probes the loopback port every 100 ms and times out after 5 s (`504`).
-3. **Proxies HTTP, streaming & WebSockets**: Forwards HTTP/1.1 requests (`Content-Length` bodies up to 4 MB; chunked request bodies are rejected), streams responses of arbitrary size through a fixed 64 KB buffer, and tunnels WebSocket upgrades bidirectionally.
-4. **Hibernates when idle**: After `--idle-ms` with `in_flight == 0` (open WebSockets count as in-flight), or on `POST /_eggs/hibernate/<id>`, `eggs` sends `POST /__eggs/hibernate` to the Egg. The bootstrapper runs optional `onHibernate(ctx)`, `PRAGMA wal_checkpoint(TRUNCATE)`, `db.close()`, and exits `0` after 5 ms. If the process is still alive after 2 s, the daemon sends `SIGKILL` and counts a crash.
-5. **Wakes on traffic or scheduled alarms**: The next request re-hatches an exited Egg with its `egg.db` state intact (requests during the brief exit/reap window receive `503` retry-shortly). `ctx.setAlarm(delayMs)` writes `<egg_dir>/alarm.txt`; the 100 ms sweep syncs/fires due alarms (max 16 per sweep) and hatches cold Eggs for due alarms. See [Writing Eggs](docs/writing-eggs.md#durable-alarms) for exact alarm semantics.
-6. **Operates across nodes**: With both `--s3-endpoint` and `--s3-bucket` configured, supports path-style S3/R2 leases and `egg.db` snapshots with optional SigV4 signing, pre-hatch lease/pull, post-hibernate push + lease release, periodic checkpoint + upload (`--backup-ms`), and transparent peer forwarding when another node owns the active lease. Also supports rolling reloads (`eggs deploy`), structured JSONL logs, and Prometheus metrics (`/_eggs/metrics`).
+---
 
-## Documentation
+## Benchmarks: `eggs` vs. Cloudflare `workerd`
 
-| Guide | Description |
-|---|---|
-| [Documentation Index](docs/index.md) | Overview and how `eggs` works |
-| [Getting Started](docs/getting-started.md) | Build, run examples, inspect local state, test HTTP/WebSockets/hibernation |
-| [Writing Eggs](docs/writing-eggs.md) | Module contract, `req`/`ctx`, SQLite, WebSockets, `onAlarm`, `onHibernate`, permissions |
-| [API & CLI Reference](docs/api-reference.md) | Exact routing, `/_eggs/*` endpoints, response shapes, status codes, CLI flags |
-| [Deployment & S3 Sync](docs/deployment-and-s3.md) | Caddy/Nginx, Linux sandbox, S3/R2 leases + snapshots, peer forwarding, deploy, tuning |
-| [Observability](docs/observability.md) | JSONL log events, Prometheus metrics, stats JSON, live Egg list |
-| [Troubleshooting](docs/troubleshooting.md) | Error statuses, stale leases, alarm caveats, deploy/S3 issues |
-| [Architecture](ARCHITECTURE.md) | Internal Zig + `libxev` design, state machines, buffers, and directory layout |
+Measured solo inside Linux Docker (`debian:bookworm-slim`, `aarch64`, `Seccomp: 2` via [seccomp-iouring.json](bench/vs-workerd/seccomp-iouring.json), `eggs` with `io_uring` + `--simple-sandbox`, `ff 0.5.0`, `workerd 2026-12-17`, `duration=5.0s`, `concurrency=8`, `cold_n=20`, `actors=8`) on identical SQLite-backed counters:
 
-## Prerequisites
+| Metric | `eggs` (`io_uring` + `--simple-sandbox`) | `workerd` |
+| --- | --- | --- |
+| **Binary size (MB)** | **6.52** (`0.9` eggs + `5.6` ff) | 147.75 |
+| **Idle RSS (MiB)** | **10.7** | 64.5 |
+| **Cold start p50 / p95 / p99 / p100 (ms)** | 4.90 / 7.58 / 8.70 / **8.98** | **2.28 / 3.99 / 8.64** / 9.80 |
+| **1-actor req/s** | **3,884** | 3,522 |
+| **1-actor p50 / p95 / p99 / p100 (ms)** | **1.67** / 3.71 / **5.05 / 11.32** | 2.10 / **3.18** / 5.54 / 15.83 |
+| **1-actor RSS (MiB)** | **19.9** | 174.3 |
+| **8-actor req/s** | **3,897** | 2,441 |
+| **8-actor p50 / p95 / p99 / p100 (ms)** | **1.66 / 3.61 / 4.74** / 22.77 | 3.19 / 3.95 / 7.02 / **15.75** |
+| **8-actor RSS (MiB)** | **82.9** | 158.3 |
 
-- **Zig 0.17.1**
-- **Fairyfly (`ff`)** on `PATH` (or pass `--ff-bin /path/to/ff`)
+See [bench/vs-workerd](bench/vs-workerd/README.md) to reproduce locally or in Docker.
 
-Default `--entry` (`examples/counter.js`) and `--boot-js` (`runtime/egg_boot.js`) paths are relative to the daemon's current working directory, so run from the repository root or pass explicit paths.
-
-## Build & Test
-
-```sh
-zig build test
-zig build
-# Linux epoll build if io_uring is unavailable:
-# zig build -Doptimize=ReleaseFast -Dio_uring=false
-```
+---
 
 ## Quickstart
 
-Start `eggs` with both the default counter app and a named WebSocket/alarm chat app (protecting control routes with `--admin-token` here):
+### Prerequisites
+
+- **Zig 0.17.1**
+- **Fairyfly (`ff` 0.5.0+)** on `PATH` (or pass `--ff-bin /path/to/ff`)
+
+### Build & Test
+
+```sh
+zig build -Doptimize=ReleaseFast   # stripped < 1 MB binary -> zig-out/bin/eggs
+zig build test                     # unit tests
+make ci                            # fmt + ReleaseFast + unit + integration + fuzzers
+make cov                           # kcov DWARF coverage report
+```
+
+### Run
 
 ```sh
 ./zig-out/bin/eggs \
@@ -65,50 +78,78 @@ Start `eggs` with both the default counter app and a named WebSocket/alarm chat 
   --admin-token my-secret-token
 ```
 
-Send requests to isolated Eggs:
+```text
+eggs v0.1.0  (io_uring · sandbox on)
+  listen   http://127.0.0.1:8787  (node-1)
+  apps     default → examples/counter.js  (+1 more)
+  state    .eggs-data  (idle 5000ms · backup off · s3 off)
+  auth     admin token enabled
+12:00:01.204  HATCH      default/alpha   port=19000 pid=4821 epoch=1
+```
+
+Interact with isolated Eggs:
 
 ```sh
-# Default app: hatch & increment "alpha"
+# Hatch & increment Egg "alpha"
 curl -s -X POST http://127.0.0.1:8787/eggs/alpha/inc   # {"id":"alpha","count":1}
 curl -s -X POST http://127.0.0.1:8787/eggs/alpha/inc   # {"id":"alpha","count":2}
 
-# Named app "chat": schedule a wake-up alarm on "room-1"
+# Schedule an autonomous wake-up alarm on app "chat", Egg "room-1"
 curl -s -X POST -H "Authorization: Bearer my-secret-token" \
   "http://127.0.0.1:8787/_eggs/apps/chat/alarm/room-1?in_ms=500"
 
-# Inspect daemon stats, metrics & non-free eggs
-curl -s -H "Authorization: Bearer my-secret-token" http://127.0.0.1:8787/_eggs/stats
-curl -s -H "Authorization: Bearer my-secret-token" http://127.0.0.1:8787/_eggs/metrics
-curl -s -H "Authorization: Bearer my-secret-token" http://127.0.0.1:8787/_eggs/list
-
-# Manually hibernate "alpha" (or wait 5s for automatic idle hibernation)
+# Hibernate "alpha" (or wait 5s for idle hibernation) & wake with state intact
 curl -s -X POST -H "Authorization: Bearer my-secret-token" \
   http://127.0.0.1:8787/_eggs/hibernate/alpha
-
-# Wait for process exit + 100ms reap sweep (otherwise a request may get 503),
-# then re-hatch "alpha" — SQLite state survives hibernation
-sleep 0.2
+sleep 0.15
 curl -s http://127.0.0.1:8787/eggs/alpha/count         # {"id":"alpha","count":2}
 
-# Rolling deploy (entry path is resolved on the daemon's CWD)
+# Rolling deploy
 ./zig-out/bin/eggs deploy --target http://127.0.0.1:8787 --app default --entry ./examples/counter.js --token my-secret-token
 ```
 
-Note: `--admin-token` protects control routes (`/_eggs/stats`, `/_eggs/metrics`, `/_eggs/list`, `/_eggs/deploy`, hibernate, and alarm endpoints); `/_eggs/health` and Egg proxy routes remain public.
+### Linux Docker (`io_uring` + `--simple-sandbox`)
 
-### Optional S3/R2 Snapshot & Conditional Lease Sync
-
-S3 features require both `--s3-endpoint` and `--s3-bucket`:
+Run with the included default-deny seccomp profile so `io_uring`, Landlock, and seccomp-bpf all work together (`Seccomp: 2`):
 
 ```sh
-./zig-out/bin/eggs \
-  --entry examples/counter.js \
-  --s3-endpoint http://127.0.0.1:9000 \
-  --s3-bucket eggs-state \
-  --s3-access-key minioadmin \
-  --s3-secret-key minioadmin \
-  --node-id node-1 \
-  --advertise-addr 127.0.0.1:8787
+docker run --rm --security-opt seccomp=bench/vs-workerd/seccomp-iouring.json ...
 ```
 
-Objects are stored path-style at `/<bucket>/eggs/<app>/<id>/lease.json` and `/<bucket>/eggs/<app>/<id>/egg.db` (the app segment is `default` for the default app). See [Deployment & S3 Sync](docs/deployment-and-s3.md) for lease conflict, peer forwarding, backup, and snapshot details.
+---
+
+## Built for Stateful AI Agents
+
+`eggs` maps 1-to-1 to stateful AI agents: each agent ID gets its own isolated process, private SQLite conversation/tool memory (`ctx.db`), WebSocket streaming, and `ctx.setAlarm()` for autonomous background follow-ups — hibernating to 0 RAM between turns. See the [AI Agents Guide](docs/ai-agents.md).
+
+---
+
+## Documentation
+
+### Start Here
+| Guide | Description |
+|---|---|
+| [Documentation Index](docs/index.md) | Overview, architecture diagram, and guide map |
+| [Getting Started](docs/getting-started.md) | Build, run examples, inspect local state, test HTTP/WebSockets/hibernation |
+| [Writing Eggs](docs/writing-eggs.md) | Module contract, `req`/`ctx`, SQLite, WebSockets, `onAlarm`, `onHibernate`, permissions |
+| [AI Agents Guide](docs/ai-agents.md) | Multi-agent setup, private SQLite memory, alarms, `--allow-net`, and scaling |
+
+### Build, Operate & Reference
+| Guide | Description |
+|---|---|
+| [API & CLI Reference](docs/api-reference.md) | Routing, `/_eggs/*` endpoints, status codes, and all CLI flags |
+| [Deployment & S3 Sync](docs/deployment-and-s3.md) | Caddy/Nginx, Linux sandbox, S3/R2 leases + snapshots, peer forwarding, deploy |
+| [Observability](docs/observability.md) | Pretty TTY & JSONL log events, Prometheus metrics, stats JSON |
+| [Troubleshooting](docs/troubleshooting.md) | Failure modes, stale leases, alarm caveats, deploy/S3 issues |
+
+### Internals & Benchmarks
+| Guide | Description |
+|---|---|
+| [Architecture](ARCHITECTURE.md) | Zig + `libxev` internals, `ConnState` machine, SoA tables, fixed-capacity invariants |
+| [Benchmarks (`eggs` vs `workerd`)](bench/vs-workerd/README.md) | Reproducible SQLite actor benchmark suite |
+
+---
+
+## License
+
+Free for **self-hosting only** (unmodified official binaries). Reverse engineering, decompilation, disassembly, modification, redistribution, and offering `eggs` as a managed/hosted service to third parties are prohibited without prior written permission. See [LICENSE](LICENSE) for full terms.

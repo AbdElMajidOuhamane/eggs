@@ -26,7 +26,7 @@ zig build -Doptimize=ReleaseFast -Dio_uring=false
 zig build run -- --entry examples/counter.js --port 8787 --idle-ms 5000
 ```
 
-On Linux, `eggs` defaults to the `io_uring` backend. If `io_uring` is unavailable at runtime, `Server.create` prints `eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll` and exits with an error; there is no automatic fallback. On macOS, the vendored `libxev` native backend (kqueue) is used. `-Dio_uring=false` only affects the `eggs` binary build, not `ff`.
+On Linux, `eggs` defaults to the `io_uring` backend. If `io_uring` is unavailable at runtime, `Server.create` prints `eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll` and exits with an error; there is no automatic fallback. On macOS, `libxev`'s native backend (kqueue) is used. `-Dio_uring=false` only affects the `eggs` binary build, not `ff`. For Linux Docker with `io_uring` and `--simple-sandbox`, pass `--security-opt seccomp=bench/vs-workerd/seccomp-iouring.json`.
 
 ## 1. Run Your First Egg (`counter.js`)
 
