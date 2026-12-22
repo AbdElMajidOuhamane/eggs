@@ -36,8 +36,8 @@ Extra fields are appended per event:
 
 | Event | Extra Fields | Emitted When |
 |---|---|---|
-| `daemon_start` | `listen` (`"host:port"`), `idle_ms`, `backup_ms` | After `Server.create` succeeds |
-| `daemon_stop` | *(none)* | After the event loop returns on stopping signal |
+| `daemon_start` | `listen` (`"host:port"`), `idle_ms`, `backup_ms` | After `Server.create` succeeds (**JSON mode only**; pretty mode prints the 5-line startup banner) |
+| `daemon_stop` | *(none)* | After the event loop returns on stopping signal (**JSON mode only**; pretty mode prints `eggs stopped  hatches=<N> crashes=<N>`) |
 | `egg_hatch` | `port`, `pid`, `epoch` | After `ff` spawn + local lease acquisition succeeds |
 | `egg_hatch_error` | `err` | `spawnProcess` returns an error during a request-triggered hatch |
 | `egg_hibernate` | `epoch` | Reaped process exited `0` while slot state was `hibernating` |
@@ -50,8 +50,8 @@ Extra fields are appended per event:
 
 Implementation details:
 
-- Each event is formatted into a fixed 512-byte stack buffer. If the prefix or extra fields do not fit, the event is silently dropped.
-- Daemon events are JSONL, but Egg processes inherit the daemon's `stdout`/`stderr`. Any `console.log`/`console.error` output from `ff` or user code appears interleaved on `stderr` as plain text.
+- Each event is formatted into a fixed 512-byte stack buffer. If the prefix or extra fields do not fit in JSONL mode, the event is silently dropped.
+- Daemon events are formatted as JSONL or pretty lines depending on `--log-format`, but Egg processes inherit the daemon's `stdout`/`stderr`. Any `console.log`/`console.error` output from `ff` or user code appears interleaved on `stderr` as plain text.
 - Bootstrapper errors use plain `console.error` messages such as `egg_boot: alarm error: ...`, `egg_boot: hibernate error: ...`, `egg_boot: checkpoint error: ...`.
 
 ## Prometheus Metrics (`GET /_eggs/metrics`)
@@ -69,8 +69,8 @@ Implementation details:
 | `eggs_crashes_total` | counter | Reaped processes not counted as clean hibernations |
 | `eggs_alarms_fired_total` | counter | Due alarms popped from the table, even if dispatch is skipped/fails |
 | `eggs_s3_pulls_total` | counter | Remote snapshots found and written during hatch |
-| `eggs_s3_pushes_total` | counter | Post-hibernation snapshot push attempts that reached upload (success or failure) |
-| `eggs_s3_backups_total` | counter | Successful periodic backup uploads |
+| `eggs_s3_pushes_total` | counter | Post-hibernation snapshot push attempts that reached upload (success, failure, or missing local `egg.db`) |
+| `eggs_s3_backups_total` | counter | Periodic backup calls where `pushSnapshot` returned without error (including a silent no-op if `egg.db` is missing locally) |
 | `eggs_peer_forwards_total` | counter | Cross-node forward attempts after peer address resolve/socket init |
 | `eggs_deploys_total` | counter | Accepted deploy requests |
 

@@ -129,7 +129,7 @@ Periodic backups run only when S3 is enabled and `--backup-ms > 0`. For each `wa
 1. The daemon updates `last_backup_ms` and sends `POST /__eggs/checkpoint` (fire-and-forget).
 2. The bootstrapper runs `PRAGMA wal_checkpoint(PASSIVE)` and responds.
 3. The daemon immediately uploads `egg.db` with `PUT`.
-4. On upload success, `s3_backups_total` increments and `s3_backup` is logged. On failure, `s3_backup_error` is logged.
+4. If `pushSnapshot` returns without error (including a silent no-op if `egg.db` does not exist locally), `s3_backups_total` increments and `s3_backup` is logged. On error, `s3_backup_error` is logged.
 
 Because the upload is of `egg.db` only and `PASSIVE` does not guarantee the WAL is fully merged/truncated, this is a best-effort periodic snapshot rather than a full WAL archive.
 

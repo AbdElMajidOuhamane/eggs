@@ -34,12 +34,15 @@ export default {
       const { prompt } = req.json();
       ctx.db.exec(`INSERT INTO messages (role, content) VALUES (?, ?)`, ["user", prompt]);
 
-      const history = ctx.db.all(`SELECT role, content FROM messages ORDER BY id`);
+      const history = ctx.db.rows(`SELECT role, content FROM messages ORDER BY id`);
       const res = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: `Bearer ${OPENAI_API_KEY}`,
+          // Note: eggs does not forward host env vars like OPENAI_API_KEY into
+          // Egg processes (--allow-env is fixed to EGG_*). Inject credentials
+          // via a local proxy/gateway in --allow-net or pass a scoped token per request.
+          authorization: `Bearer ${req.headers["x-llm-token"] ?? ""}`,
         },
         body: JSON.stringify({ model: "gpt-4o-mini", messages: history }),
       });
@@ -57,7 +60,7 @@ export default {
 
     return Response.json({
       agent: ctx.id,
-      messages: ctx.db.all(`SELECT id, role, content FROM messages ORDER BY id`),
+      messages: ctx.db.rows(`SELECT id, role, content FROM messages ORDER BY id`),
     });
   },
 
@@ -75,7 +78,7 @@ export default {
 
 ## 2. Run Multi-Role Agents
 
-Register specialist agent bundles with `--app`, allow outbound LLM + agent-to-agent scopes via `--allow-net`, and set `--idle-ms` higher than your slowest LLM call:
+Register specialist agent bundles with `--app`, allow outbound LLM + agent-to-agent scopes via `--allow-net`, and tune `--idle-ms` for how long warm agents stay resident between turns:
 
 ```sh
 ./zig-out/bin/eggs \
@@ -94,15 +97,20 @@ Register specialist agent bundles with `--app`, allow outbound LLM + agent-to-ag
 
 ```sh
 # Chat with agent "user-42" (hatches on demand)
-curl -s -X POST http://127.0.0.1:8787/eggs/user-42/chat \
+curl -s -X POST -H "Content-Type: application/json" \
+  -H "X-LLM-Token: $OPENAI_API_KEY" \
+  http://127.0.0.1:8787/eggs/user-42/chat \
   -d '{"prompt":"Summarize my last 3 tasks"}'
 
 # Call a specialist "researcher" agent for "task-7"
-curl -s -X POST http://127.0.0.1:8787/apps/researcher/eggs/task-7/chat \
+curl -s -X POST -H "Content-Type: application/json" \
+  -H "X-LLM-Token: $OPENAI_API_KEY" \
+  http://127.0.0.1:8787/apps/researcher/eggs/task-7/chat \
   -d '{"prompt":"Find Zig 0.17 release notes"}'
 
 # Schedule a follow-up wake-up
-curl -s -X POST http://127.0.0.1:8787/eggs/user-42/schedule \
+curl -s -X POST -H "Content-Type: application/json" \
+  http://127.0.0.1:8787/eggs/user-42/schedule \
   -d '{"delay_ms":300000}'
 ```
 
@@ -112,6 +120,7 @@ Agent-to-agent delegation works over plain `fetch("http://127.0.0.1:8787/apps/co
 
 ## Production Notes
 
-- **Long LLM calls**: Keep `--idle-ms` above your slowest model/tool latency so an agent does not hibernate mid-turn.
+- **Secrets & environment isolation**: `eggs` intentionally runs every Egg with `--allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR` and only passes those variables plus `FF_WATCH_PARENT` and `PATH` into the child process. Arbitrary host environment variables (like `OPENAI_API_KEY`) are **not** forwarded into Eggs. To keep API keys out of agent code, route outbound LLM calls through a local proxy/gateway allowed via `--allow-net` or pass scoped per-request tokens in headers.
+- **Idle hibernation vs. slow LLM calls**: Active HTTP `fetch` requests and open WebSockets increment `in_flight`, so an Egg will **not** idle-hibernate while a request is in progress. Tune `--idle-ms` based on how long you want warm agents to stay in memory between turns (trading RAM against a few-millisecond cold hatch).
 - **Linux Docker**: Run with `--security-opt seccomp=bench/vs-workerd/seccomp-iouring.json` so `io_uring` and `--simple-sandbox` (Landlock + seccomp-bpf) both work cleanly.
 - **Multi-node scale**: Enable `--s3-endpoint`, `--s3-bucket`, `--node-id`, and `--advertise-addr` so agent SQLite state syncs to S3/R2 and requests transparently forward to the node holding that agent's lease.
