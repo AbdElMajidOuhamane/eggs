@@ -13,7 +13,7 @@
 | **Isolation Boundary** | **Dedicated `ff` OS process** per active Egg slot, running `runtime/egg_boot.js` |
 | **Capability Security** | Fairyfly deny-by-default `--allow-read/write/net/env` + resource caps + Linux `--simple-sandbox` (Landlock + seccomp, default on Linux, disabled by `--no-sandbox`) |
 | **Orphan Prevention** | `FF_WATCH_PARENT=<eggs_pid>` passed in the child environment |
-| **Per-Egg Storage** | Private SQLite database `<egg_dir>/egg.db`, opened with `Database.open`; bootstrapper runs `PRAGMA wal_checkpoint(PASSIVE)` on periodic checkpoint and `PRAGMA wal_checkpoint(TRUNCATE)` + `db.close()` on hibernate |
+| **Per-Egg Storage** | Private SQLite database `<egg_dir>/egg.db`, opened with `Database.open` + `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`; bootstrapper runs `PRAGMA wal_checkpoint(PASSIVE)` on periodic checkpoint and `PRAGMA wal_checkpoint(TRUNCATE)` + `db.close()` on hibernate |
 | **Coordination / Fencing** | Local monotonic epoch `<egg_dir>/lease.txt`; optional remote S3/R2 `lease.json` with `If-None-Match` / `If-Match` CAS and peer owner discovery |
 | **Snapshot Sync** | S3/R2 path-style HTTP/1.1 & HTTPS with optional AWS SigV4 (`lease.json` + `egg.db`; 32 MB snapshot cap) |
 | **Streaming & WebSockets** | Fixed-buffer chunked streaming (request `Content-Length` ≤ 4 MB, arbitrary response size) + bidirectional raw WebSocket tunnel |
@@ -65,7 +65,7 @@ Path resolution: the boot and entry paths are resolved with `realPathFile` if th
 2. **Compile-Time Caps (`src/core/config.zig`)**
    - `MAX_EGGS = 128`, `MAX_CONNS = 128`, `MAX_APPS = 16`, `MAX_ALARMS = 256`, `MAX_EGG_ID_LEN = 64`, `MAX_APP_NAME_LEN = 32`.
    - `READ_BUF_SIZE = 32768`, `WRITE_BUF_SIZE = 65536`, `MAX_REQ_BODY_BYTES = 4 * 1024 * 1024`, `MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024`, `MAX_PATH_BYTES = 1024`, `MAX_ADMIN_TOKEN_LEN = 256`, `MAX_KEEP_ALIVE_REQS = 128`.
-   - Timers: `SWEEP_INTERVAL_MS = 100`, `HATCH_TIMEOUT_MS = 5000`, `HIBERNATE_GRACE_MS = 2000`.
+   - Timers: `SWEEP_INTERVAL_MS = 100` (idle hibernation, backups, alarms), `HATCH_PROBE_INTERVAL_MS = 1` (dedicated `hatch_timer`, active only while an Egg is hatching), `HATCH_TIMEOUT_MS = 5000`, `HIBERNATE_GRACE_MS = 2000`.
 3. **Struct-of-Arrays (SoA) Tables**
    - `src/lifecycle/egg_table.zig`: hot columns `states`, `app_idx`, `ports`, `in_flight`, `pids`, `last_active_ms`, `hatch_started_ms`, `hibernate_started_ms`, `last_backup_ms`, `reload_pending`, `epochs`; cold columns `ids`, `egg_dirs`, `etags`; plus `StaticSlotPool(MAX_EGGS)` and counters.
    - `src/lifecycle/alarm.zig`: hot columns `active`, `app_idx`, `fire_at_ms`; cold columns `ids`; `active_count`, `fired_total`.
