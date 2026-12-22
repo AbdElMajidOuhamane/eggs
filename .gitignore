@@ -16,3 +16,4 @@ kcov-output/
 # OS & local env
 .DS_Store
 .env
+node_modules/
