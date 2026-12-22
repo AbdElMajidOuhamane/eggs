@@ -240,7 +240,7 @@ pub fn printUsage(color: bool) void {
             "  --base-port <n>           Starting loopback port for eggs (default: 19000)\n" ++
             "  --data-dir <path>         State directory for SQLite & leases (default: .eggs-data)\n" ++
             "  --entry <path>            Default app JS/TS module (default: examples/counter.js)\n" ++
-            "  --app <name>=<path>       Register additional app bundle (repeatable, up to 16)\n" ++
+            "  --app <name>=<path>       Register additional app bundle (repeatable, up to 15; 16 apps total with default)\n" ++
             "  --boot-js <path>          Fairyfly bootstrapper (default: runtime/egg_boot.js)\n" ++
             "  --ff-bin <path>           Path to Fairyfly binary (default: ff)\n\n" ++
             "{s}Lifecycle & Limits:{s}\n" ++
@@ -281,7 +281,7 @@ pub fn printArgError(cmd: []const u8, err: config.ParseError, bad_arg: ?[]const 
         error.UnknownFlag => "unknown flag",
         error.MissingValue => "missing required value for",
         error.InvalidValue => "invalid value for",
-        error.TooManyApps => "too many --app entries (max 16) at",
+        error.TooManyApps => "too many --app entries (max 15; 16 apps total with default) at",
         error.DuplicateApp => "duplicate app name at",
     };
 

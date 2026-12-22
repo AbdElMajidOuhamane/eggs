@@ -305,48 +305,6 @@ fn matchValueFlag(
     return null;
 }
 
-pub fn printUsage() void {
-    const text =
-        \\eggs - Fairyfly stateful-cell daemon (celld architecture, QuickJS-ng process isolation)
-        \\
-        \\Usage:
-        \\  eggs [options]
-        \\  eggs deploy --target <url> --app <name> --entry <path> [--token <secret>]
-        \\
-        \\Options:
-        \\  --host <ip>               Bind address (default: 127.0.0.1)
-        \\  --port <n>                Listen port (default: 8787)
-        \\  --base-port <n>           Starting loopback port for egg processes (default: 19000)
-        \\  --data-dir <path>         State directory for per-egg SQLite & leases (default: .eggs-data)
-        \\  --entry <path>            Default app JS/TS module path (default: examples/counter.js)
-        \\  --app <name>=<path>       Register additional app bundle (repeatable, up to 16)
-        \\  --boot-js <path>          Fairyfly bootstrapper script (default: runtime/egg_boot.js)
-        \\  --ff-bin <path>           Path to Fairyfly binary (default: ff)
-        \\  --idle-ms <ms>            Idle hibernation timeout in ms (default: 30000)
-        \\  --backup-ms <ms>          Periodic S3 WAL backup interval in ms (default: 0 = hibernate-only)
-        \\  --max-heap <size>         Per-egg QuickJS heap cap (default: 32MB)
-        \\  --max-stack <size>        Per-egg JS stack cap (default: 1MB)
-        \\  --cpu-budget <ms>         Per-egg sync CPU budget in ms (default: 500)
-        \\  --max-log-bytes <size>    Per-egg console.* byte cap (default: 1MB)
-        \\  --max-connections <n>     Per-egg HTTP connection cap (default: 64)
-        \\  --allow-net <scopes>      Extra outbound --allow-net scopes for eggs
-        \\  --deny-private-net        Pass --deny-private-net to egg processes
-        \\  --no-sandbox              Disable Linux --simple-sandbox
-        \\  --s3-endpoint <url>       S3/R2 endpoint URL (http:// or https://)
-        \\  --s3-bucket <name>        S3/R2 bucket for snapshots & conditional leases
-        \\  --s3-region <region>      S3/R2 region (default: us-east-1)
-        \\  --s3-access-key <key>     S3/R2 access key ID
-        \\  --s3-secret-key <secret>  S3/R2 secret access key
-        \\  --s3-insecure-tls         Skip TLS cert verification for self-signed S3 endpoints
-        \\  --node-id <id>            Node identifier for lease ownership (default: node-1)
-        \\  --advertise-addr <h:p>    Peer-reachable host:port for cross-node forwarding
-        \\  --admin-token <secret>    Require Authorization: Bearer <secret> on /_eggs/* routes
-        \\  -h, --help                Show this help
-        \\
-    ;
-    std.debug.print("{s}", .{text});
-}
-
 test "parseArgs backup, advertise-addr, and deploy" {
     const args = [_][]const u8{
         "eggs",

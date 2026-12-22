@@ -16,6 +16,5 @@
         "src",
         "runtime",
         "examples",
-        "vendor",
     },
 }
