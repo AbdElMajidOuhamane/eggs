@@ -222,6 +222,7 @@ Value flags accept both `--flag value` and `--flag=value`. Boolean flags must be
 | `--node-id <id>` | `node-1` | Node identifier; valid name, 1..64 chars `[a-zA-Z0-9_-]` |
 | `--advertise-addr <host:port>` | `<host>:<port>` | Peer-reachable address stored in remote leases; must be non-empty |
 | `--admin-token <secret>` | *(none)* | Requires `Authorization: Bearer <secret>` on protected control routes; length 1..256 |
+| `--log-format <mode>` | `auto` | Output format on `stderr`: `auto` (pretty on TTY, JSONL when piped), `pretty`, or `json` |
 | `-h, --help` | — | Prints usage and exits immediately (remaining args are ignored) |
 
 ## CLI Flags (`eggs deploy`)

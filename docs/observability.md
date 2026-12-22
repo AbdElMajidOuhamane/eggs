@@ -12,9 +12,11 @@ Authorization: Bearer <secret>
 
 `/_eggs/health` stays public. See [API & CLI Reference](api-reference.md) for exact auth scope and error responses.
 
-## Structured JSONL Logs
+## Structured JSONL & Pretty TTY Logs
 
-Daemon events are emitted with `log.emit` to `stderr` as one JSON object per line:
+By default (`--log-format=auto`), `eggs` renders a compact startup card and aligned color-coded lifecycle lines when `stderr` is an interactive TTY (respecting `NO_COLOR` and `TERM=dumb`), and emits machine-readable JSONL when piped or redirected. Use `--log-format=json` to force JSONL or `--log-format=pretty` to force pretty output.
+
+Daemon events in JSONL mode are emitted with `log.emit` to `stderr` as one JSON object per line:
 
 ```json
 {"ts":1766000000000,"node":"node-1","event":"egg_hatch","app":"default","egg":"alpha","port":19000,"pid":1234,"epoch":1}

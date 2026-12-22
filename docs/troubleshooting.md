@@ -13,7 +13,7 @@ This page lists failure modes and limitations that follow directly from the curr
 | Symptom | Likely Cause / What the Code Does |
 |---|---|
 | `500 {"error":"failed to hatch egg"}` | `spawnProcess` failed: missing `ff`, bad entry/boot path, directory permission issue, S3 error during lease/pull, or lease write failure. Check `egg_hatch_error` JSONL event and `ff` stderr output. |
-| `504 {"error":"egg failed to hatch in time"}` | The loopback port did not become connectable within `HATCH_TIMEOUT_MS` (5000 ms, checked every 100 ms). The process is sent `SIGKILL` and the slot is cleared. Common causes: `ff` failed to import the entry or boot script, port conflict in `--base-port..--base-port+127`, or caps too tight. |
+| `504 {"error":"egg failed to hatch in time"}` | The loopback port did not become connectable within `HATCH_TIMEOUT_MS` (5000 ms, checked every 1 ms via `hatch_timer`). The process is sent `SIGKILL` and the slot is cleared. Common causes: `ff` failed to import the entry or boot script, port conflict in `--base-port..--base-port+127`, or caps too tight. |
 | `502 {"error":"empty response from egg"}` / connect/write/read errors | The Egg process died or closed without sending a complete response, or peer/upstream connection failed. Check interleaved `ff` stderr. |
 | `503 {"error":"egg is hibernating, retry shortly"}` | The slot is still `hibernating` while the old process exits and is reaped by the 100 ms sweep. Retry shortly; the next request will hatch a fresh process. |
 | `503 {"error":"max eggs capacity reached"}` | All `MAX_EGGS` (128) slots are non-free. Idle warm Eggs eventually hibernate; manual hibernate requires zero `in_flight`. |
