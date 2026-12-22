@@ -17,6 +17,7 @@ pub const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 pub const HATCH_TIMEOUT_MS: i64 = 5000;
 pub const HIBERNATE_GRACE_MS: i64 = 2000;
 pub const SWEEP_INTERVAL_MS: u64 = 100;
+pub const HATCH_PROBE_INTERVAL_MS: u64 = 1;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_ENV_VAL_BYTES: usize = 1024;
 pub const MAX_ADMIN_TOKEN_LEN: usize = 256;
@@ -35,6 +36,7 @@ comptime {
     assert(HATCH_TIMEOUT_MS > 0);
     assert(HIBERNATE_GRACE_MS > 0);
     assert(SWEEP_INTERVAL_MS > 0);
+    assert(HATCH_PROBE_INTERVAL_MS > 0 and HATCH_PROBE_INTERVAL_MS <= SWEEP_INTERVAL_MS);
     assert(MAX_ADMIN_TOKEN_LEN > 0 and MAX_ADMIN_TOKEN_LEN <= 1024);
     assert(MAX_KEEP_ALIVE_REQS > 0);
 }
