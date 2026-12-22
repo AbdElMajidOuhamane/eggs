@@ -6,7 +6,7 @@
 
 # `eggs` Documentation
 
-`eggs` is a single-binary Zig + `libxev` stateful actor daemon (`celld` architecture) built for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime.
+`eggs` is a single-binary Zig + `libxev` stateful actor daemon built for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime.
 
 ## How `eggs` Works
 
@@ -90,5 +90,5 @@ curl -s http://127.0.0.1:8787/eggs/user-2/   # {"id":"user-2","hits":1}
 ### Internals & Benchmarks
 | Document | What you'll learn |
 |---|---|
-| [Architecture](../ARCHITECTURE.md) | Internal Zig + `libxev` design, state machines, buffers, TigerStyle invariants |
+| [Architecture](../ARCHITECTURE.md) | Internal Zig + `libxev` design, state machines, buffers, fixed-capacity invariants |
 | [Benchmarks (`eggs` vs `workerd`)](../bench/vs-workerd/README.md) | Reproducible SQLite actor benchmark harness & results |

@@ -21,7 +21,7 @@
 
 ## What is `eggs`?
 
-`eggs` is a single-binary Zig + `libxev` stateful actor daemon (`celld` architecture). You write a standard JavaScript/TypeScript handler (`export default { fetch(req, ctx) }`), and `eggs` turns every entity ID — a user, chat room, tenant, workflow, or AI agent — into an **isolated, persistent, scale-to-zero process**:
+`eggs` is a single-binary Zig + `libxev` stateful actor daemon. You write a standard JavaScript/TypeScript handler (`export default { fetch(req, ctx) }`), and `eggs` turns every entity ID — a user, chat room, tenant, workflow, or AI agent — into an **isolated, persistent, scale-to-zero process**:
 
 - **Process-level isolation**: Each active Egg runs in its own `ff` (QuickJS-ng) OS process with deny-by-default `--allow-read/write/net/env`, heap/stack/CPU/log/connection caps, `FF_WATCH_PARENT` orphan cleanup, and Linux Landlock + seccomp-bpf (`--simple-sandbox`).
 - **Private SQLite per Egg**: Every Egg gets its own `<egg_dir>/egg.db` (WAL + `synchronous=NORMAL`) that survives hibernation and syncs to S3/R2 when configured.
@@ -145,7 +145,7 @@ docker run --rm --security-opt seccomp=bench/vs-workerd/seccomp-iouring.json ...
 ### Internals & Benchmarks
 | Guide | Description |
 |---|---|
-| [Architecture](ARCHITECTURE.md) | Zig + `libxev` internals, `ConnState` machine, SoA tables, TigerStyle invariants |
+| [Architecture](ARCHITECTURE.md) | Zig + `libxev` internals, `ConnState` machine, SoA tables, fixed-capacity invariants |
 | [Benchmarks (`eggs` vs `workerd`)](bench/vs-workerd/README.md) | Reproducible SQLite actor benchmark suite |
 
 ---
