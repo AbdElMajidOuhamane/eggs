@@ -404,6 +404,56 @@ pub fn writeTextResponseConn(
     return res.len;
 }
 
+pub const CONNECTION_CLOSE_HDR = "Connection: close\r\n";
+
+/// Ensures `Connection: close` is present in an HTTP/1.1 response head in `buf[0..len]`.
+/// Returns the updated length (unchanged if already present, no header boundary, or insufficient headroom).
+pub fn injectConnectionClose(buf: []u8, len: usize) usize {
+    assert(len <= buf.len);
+    const inject = CONNECTION_CLOSE_HDR;
+    const sep = std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") orelse return len;
+    const head = buf[0 .. sep + 2];
+    var pos: usize = 0;
+    while (std.mem.indexOf(u8, head[pos..], "\r\n")) |rel| {
+        const line_start = pos + rel + 2;
+        if (line_start >= head.len) break;
+        const rest = head[line_start..];
+        if (rest.len >= "connection:".len and std.ascii.eqlIgnoreCase(rest[0.."connection:".len], "connection:")) {
+            return len;
+        }
+        pos = line_start;
+    }
+    if (len + inject.len > buf.len) return len;
+    const insert_at = sep + 2;
+    std.mem.copyBackwards(u8, buf[insert_at + inject.len .. len + inject.len], buf[insert_at..len]);
+    @memcpy(buf[insert_at .. insert_at + inject.len], inject);
+    const new_len = len + inject.len;
+    assert(new_len <= buf.len);
+    return new_len;
+}
+
+test "injectConnectionClose inserts header only when missing and headroom permits" {
+    var buf: [128]u8 = undefined;
+    const raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    @memcpy(buf[0..raw.len], raw);
+    const n1 = injectConnectionClose(&buf, raw.len);
+    try std.testing.expectEqualStrings(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        buf[0..n1],
+    );
+
+    // Already present (case-insensitive): unchanged.
+    const with_conn = "HTTP/1.1 200 OK\r\nconnection: keep-alive\r\n\r\n{}";
+    @memcpy(buf[0..with_conn.len], with_conn);
+    const n2 = injectConnectionClose(&buf, with_conn.len);
+    try std.testing.expectEqual(with_conn.len, n2);
+
+    // Insufficient headroom: unchanged.
+    var tight: [raw.len]u8 = undefined;
+    @memcpy(&tight, raw);
+    try std.testing.expectEqual(raw.len, injectConnectionClose(&tight, raw.len));
+}
+
 test "parseRequest metrics, deploy, forwarded, and peer forward" {
     const m = "GET /_eggs/metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
     switch (parseRequest(m)) {

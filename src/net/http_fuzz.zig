@@ -11,7 +11,7 @@ const http = @import("http.zig");
 pub const events_smoke: usize = 20_000;
 pub const events_default: ?usize = null;
 
-const Op = enum { parse_request, valid_names, forward_rewrite, write_response };
+const Op = enum { parse_request, valid_names, forward_rewrite, write_response, inject_conn_close };
 
 const verbs = [_][]const u8{ "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "" };
 const paths = [_][]const u8{
@@ -63,8 +63,8 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     _ = gpa;
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
-    const enabled = fuzz.swarmTake(rand, 4);
-    comptime assert(4 == @typeInfo(Op).@"enum".field_names.len);
+    const enabled = fuzz.swarmTake(rand, 5);
+    comptime assert(5 == @typeInfo(Op).@"enum".field_names.len);
 
     var buf: [8192]u8 = undefined;
     var out_buf: [16384]u8 = undefined;
@@ -77,6 +77,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
             .valid_names => try fuzzValidNames(rand, &buf),
             .forward_rewrite => try fuzzForwardRewrite(rand, &buf, &out_buf),
             .write_response => try fuzzWriteResponse(rand, &buf, &out_buf),
+            .inject_conn_close => try fuzzInjectConnClose(rand, &buf, &out_buf),
         }
     }
 }
@@ -220,4 +221,29 @@ fn fuzzWriteResponse(rand: std.Random, buf: *[8192]u8, out_buf: *[16384]u8) !voi
     };
     if (res > cap) return error.WriteResponseOverflow;
     if (!std.mem.endsWith(u8, out_buf[0..res], body)) return error.WriteResponseBodyMismatch;
+}
+
+fn fuzzInjectConnClose(rand: std.Random, buf: *[8192]u8, out_buf: *[16384]u8) !void {
+    const raw_len = if (rand.boolean()) blk: {
+        const s = fuzz.randomSlice(rand, buf[0..512]);
+        @memcpy(out_buf[0..s.len], s);
+        break :blk s.len;
+    } else blk: {
+        const body = fuzz.randomSlice(rand, buf[0..256]);
+        break :blk http.writeTextResponseConn(
+            out_buf[0..2048],
+            200,
+            "OK",
+            "text/plain",
+            body,
+            rand.boolean(),
+        ) catch return;
+    };
+
+    const cap = rand.intRangeAtMost(usize, raw_len, @min(raw_len + 64, out_buf.len));
+    const n1 = http.injectConnectionClose(out_buf[0..cap], raw_len);
+    if (n1 < raw_len or n1 > cap) return error.InjectConnCloseBounds;
+    // Idempotent: a second pass must never modify the buffer length.
+    const n2 = http.injectConnectionClose(out_buf[0..cap], n1);
+    if (n2 != n1) return error.InjectConnCloseNotIdempotent;
 }
