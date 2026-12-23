@@ -120,7 +120,7 @@ docker run --rm --security-opt seccomp=bench/vs-workerd/seccomp-iouring.json ...
 
 ## Built for Stateful AI Agents
 
-`eggs` maps 1-to-1 to stateful AI agents: each agent ID gets its own isolated process, private SQLite conversation/tool memory (`ctx.db`), WebSocket streaming, and `ctx.setAlarm()` for autonomous background follow-ups — hibernating to 0 RAM between turns. See the [AI Agents Guide](docs/ai-agents.md).
+`eggs` maps 1-to-1 to stateful AI agents: each agent ID gets its own isolated process, private SQLite conversation/tool memory (`ctx.db`), WebSocket streaming, and `ctx.setAlarm()` for autonomous background follow-ups — hibernating to 0 RAM between turns. Try the runnable 3-agent pipeline in [examples/multi-agent](examples/multi-agent/README.md) or read the [AI Agents Guide](docs/ai-agents.md).
 
 ---
 

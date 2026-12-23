@@ -32,6 +32,7 @@ pub const ConnState = enum(u8) {
 comptime {
     assert(@sizeOf(ConnState) == 1);
     assert(config.MAX_CONNS < NO_EGG);
+    assert(config.WRITE_BUF_SIZE > http.CONNECTION_CLOSE_HDR.len);
 }
 
 pub const Conn = struct {
@@ -894,10 +895,14 @@ pub const Server = struct {
     fn armUpstreamRead(self: *Server, conn: *Conn) void {
         self.conn_states[conn.idx] = .reading_upstream;
         conn.resp_len = 0;
+        const read_slice = if (!conn.sent_any_resp)
+            conn.write_buf[0 .. conn.write_buf.len - http.CONNECTION_CLOSE_HDR.len]
+        else
+            conn.write_buf[0..];
         conn.upstream_tcp.read(
             &self.loop,
             &conn.comp,
-            .{ .slice = &conn.write_buf },
+            .{ .slice = read_slice },
             Conn,
             conn,
             onUpstreamRead,
@@ -942,7 +947,11 @@ pub const Server = struct {
             return .disarm;
         }
 
-        conn.resp_len = n;
+        conn.resp_len = if (!conn.sent_any_resp)
+            http.injectConnectionClose(&conn.write_buf, n)
+        else
+            n;
+        assert(conn.resp_len <= conn.write_buf.len);
         conn.resp_off = 0;
         self.conn_states[conn.idx] = .writing_client;
         conn.client_tcp.write(

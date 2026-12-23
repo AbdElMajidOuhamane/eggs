@@ -9,6 +9,7 @@ zig-pkg/
 .eggs-data/
 eggs-kanban-data/
 kcov-output/
+examples/
 *.db
 *.db-wal
 *.db-shm
@@ -17,3 +18,4 @@ kcov-output/
 .DS_Store
 .env
 node_modules/
+

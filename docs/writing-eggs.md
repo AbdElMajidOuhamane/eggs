@@ -250,7 +250,7 @@ The child environment contains only `EGG_ID`, `EGG_PORT`, `EGG_DB`, `EGG_ENTRY`,
 By default, Eggs can only bind/connect to their own loopback port (`127.0.0.1:<port>`). If your Egg needs to call external APIs via `fetch(...)`, pass `--allow-net=<scopes>` (and optionally `--deny-private-net`) when starting `eggs`:
 
 ```sh
-./zig-out/bin/eggs --entry my_egg.js --allow-net=api.example.com:443 --deny-private-net
+eggs --entry my_egg.js --allow-net=api.example.com:443 --deny-private-net
 ```
 
 `--allow-net` scopes are appended to the single `--allow-net=127.0.0.1:<port>,<scopes>` argument. On Linux, `--simple-sandbox` is passed by default; `--no-sandbox` disables it. On non-Linux hosts it is never passed.
