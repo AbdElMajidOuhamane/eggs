@@ -14,7 +14,7 @@ This reference describes what the current `eggs` implementation actually does: e
 | `/apps/<app>/eggs/<id>?a=1` | `<app>` | `<id>` | `?a=1` |
 | Any path + `X-Egg-Id: <id>` | `default` or `X-Egg-App` | `<id>` | Original request target (including query) |
 
-Rules enforced by `src/net/http.zig`:
+Routing & HTTP rules:
 
 - **Valid `<id>`**: 1..64 characters matching `[a-zA-Z0-9_-]`.
 - **Valid `<app>`**: 1..32 characters matching `[a-zA-Z0-9_-]`. Path routing does not check that `<app>` is registered until dispatch; unknown apps return `404`.
@@ -26,7 +26,7 @@ Rules enforced by `src/net/http.zig`:
   - Peer forwards keep the original request target and add `X-Eggs-Forwarded: 1`.
 - **WebSockets**: detected from `Upgrade: websocket` (case-insensitive value match). `Connection` is not inspected for WebSocket detection.
 - **Request bodies**: only `Content-Length` is supported. `Transfer-Encoding: chunked` is rejected with `400`. Bodies are capped at `MAX_REQ_BODY_BYTES` (4 MB); larger `Content-Length` values return `413`.
-- **Keep-alive**: direct control/error responses honor HTTP/1.1 keep-alive (or HTTP/1.0 `Connection: keep-alive`) for up to `MAX_KEEP_ALIVE_REQS = 128` requests per socket. Proxied Egg requests are forced to `Connection: close` upstream and the client connection closes after the upstream EOF; WebSocket tunnels stay open.
+- **Keep-alive**: direct control/error responses honor HTTP/1.1 keep-alive (or HTTP/1.0 `Connection: keep-alive`) for up to `MAX_KEEP_ALIVE_REQS = 128` requests per socket. Proxied Egg requests are forced to `Connection: close` upstream, `eggs` injects `Connection: close` into the proxied response head if missing, and the client connection closes after upstream EOF; WebSocket tunnels stay open.
 
 ---
 

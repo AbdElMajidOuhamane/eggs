@@ -42,7 +42,7 @@ export default {
           // Note: eggs does not forward host env vars like OPENAI_API_KEY into
           // Egg processes (--allow-env is fixed to EGG_*). Inject credentials
           // via a local proxy/gateway in --allow-net or pass a scoped token per request.
-          authorization: `Bearer ${req.headers["x-llm-token"] ?? ""}`,
+          authorization: `Bearer ${req.headers?.get?.("x-llm-token") ?? req.headers?.["x-llm-token"] ?? ""}`,
         },
         body: JSON.stringify({ model: "gpt-4o-mini", messages: history }),
       });
@@ -81,7 +81,7 @@ export default {
 Register specialist agent bundles with `--app`, allow outbound LLM + agent-to-agent scopes via `--allow-net`, and tune `--idle-ms` for how long warm agents stay resident between turns:
 
 ```sh
-./zig-out/bin/eggs \
+eggs \
   --host 0.0.0.0 --port 8787 \
   --entry agent.js \
   --app researcher=agents/researcher.js \
@@ -122,5 +122,5 @@ Agent-to-agent delegation works over plain `fetch("http://127.0.0.1:8787/apps/co
 
 - **Secrets & environment isolation**: `eggs` intentionally runs every Egg with `--allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR` and only passes those variables plus `FF_WATCH_PARENT` and `PATH` into the child process. Arbitrary host environment variables (like `OPENAI_API_KEY`) are **not** forwarded into Eggs. To keep API keys out of agent code, route outbound LLM calls through a local proxy/gateway allowed via `--allow-net` or pass scoped per-request tokens in headers.
 - **Idle hibernation vs. slow LLM calls**: Active HTTP `fetch` requests and open WebSockets increment `in_flight`, so an Egg will **not** idle-hibernate while a request is in progress. Tune `--idle-ms` based on how long you want warm agents to stay in memory between turns (trading RAM against a few-millisecond cold hatch).
-- **Linux Docker**: Run with `--security-opt seccomp=bench/vs-workerd/seccomp-iouring.json` so `io_uring` and `--simple-sandbox` (Landlock + seccomp-bpf) both work cleanly.
+- **Linux Docker**: Run with `--security-opt seccomp=seccomp-iouring.json` so `io_uring` and `--simple-sandbox` (Landlock + seccomp-bpf) both work cleanly.
 - **Multi-node scale**: Enable `--s3-endpoint`, `--s3-bucket`, `--node-id`, and `--advertise-addr` so agent SQLite state syncs to S3/R2 and requests transparently forward to the node holding that agent's lease.

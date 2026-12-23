@@ -1,39 +1,44 @@
 # Getting Started
 
-## Prerequisites
+## Installation
 
-- **Zig 0.17.1** (`zig version` → `0.17.1`, matching `build.zig.zon`)
-- **Fairyfly (`ff`)** installed on your `PATH` (or pass `--ff-bin /path/to/ff`)
+1. **Install Fairyfly (`ff` 0.5.0+)** on `PATH` (or pass `--ff-bin /path/to/ff`):
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/ff/main/install.sh | sh
+   ```
+2. **Download the `eggs` release archive** for your platform (`linux-x86_64`, `linux-aarch64`, or `macos-aarch64`) and extract `eggs` + `runtime/egg_boot.js` (plus `seccomp-iouring.json` for Linux Docker). Put `eggs` on your `PATH`.
 
-The default paths `runtime/egg_boot.js` and `examples/counter.js` are resolved relative to the daemon's current working directory, so run the commands below from the repository root unless you pass absolute/relative paths explicitly.
+The default `--boot-js` (`runtime/egg_boot.js`) path is relative to the daemon's current working directory, so run from the extracted release directory or pass `--boot-js /path/to/egg_boot.js`.
 
-## Build & Test
-
-```sh
-# Run all Zig unit tests
-zig build test
-
-# Build debug binary -> zig-out/bin/eggs
-zig build
-
-# Build optimized release binary
-zig build -Doptimize=ReleaseFast
-
-# Linux only: build with epoll instead of io_uring
-zig build -Doptimize=ReleaseFast -Dio_uring=false
-
-# Run through the build-defined run step (passthrough args go after --)
-zig build run -- --entry examples/counter.js --port 8787 --idle-ms 5000
-```
-
-On Linux, `eggs` defaults to the `io_uring` backend. If `io_uring` is unavailable at runtime, `Server.create` prints `eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll` and exits with an error; there is no automatic fallback. On macOS, `libxev`'s native backend (kqueue) is used. `-Dio_uring=false` only affects the `eggs` binary build, not `ff`. For Linux Docker with `io_uring` and `--simple-sandbox`, pass `--security-opt seccomp=bench/vs-workerd/seccomp-iouring.json`.
+On Linux, `eggs` uses `io_uring` by default. If `io_uring` is unavailable on your host kernel or container, `eggs` prints `eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll` and exits — use the Linux `epoll` release binary instead, or on Docker pass `--security-opt seccomp=seccomp-iouring.json` so `io_uring` and `--simple-sandbox` both work.
 
 ## 1. Run Your First Egg (`counter.js`)
+
+Create a minimal SQLite-backed counter `counter.js`:
+
+```js
+export default {
+  async fetch(req, ctx) {
+    ctx.db.execNoArgs(`
+      BEGIN;
+      CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, val INTEGER NOT NULL);
+      INSERT OR IGNORE INTO kv (key, val) VALUES ('count', 0);
+      COMMIT;
+    `);
+    const path = req.url.split("?")[0];
+    if (req.method === "POST" && path === "/inc") {
+      ctx.db.execNoArgs("UPDATE kv SET val = val + 1 WHERE key = 'count'");
+    }
+    const row = ctx.db.row("SELECT val FROM kv WHERE key = 'count'");
+    return Response.json({ id: ctx.id, count: row.val });
+  },
+};
+```
 
 Start `eggs` with a 5-second idle hibernation timeout:
 
 ```sh
-./zig-out/bin/eggs --entry examples/counter.js --port 8787 --idle-ms 5000
+eggs --entry counter.js --port 8787 --idle-ms 5000
 ```
 
 In another terminal, test hatching, isolation, and hibernation:
@@ -122,9 +127,9 @@ With S3 sync enabled, an active `lease.json` and `egg.db` snapshot also exist re
 `eggs` supports up to `MAX_APPS = 16` total apps including the default app, so you can pass at most 15 additional `--app <name>=<path>` flags. The name `default` is already taken and cannot be registered again.
 
 ```sh
-./zig-out/bin/eggs \
-  --entry examples/counter.js \
-  --app chat=examples/chat.js \
+eggs \
+  --entry counter.js \
+  --app chat=chat.js \
   --port 8787 \
   --idle-ms 5000
 ```
@@ -158,4 +163,4 @@ ws.onmessage = (e) => { console.log(e.data); ws.close(); };
 ' --allow-net=127.0.0.1:8787
 ```
 
-Next: [Writing Eggs](writing-eggs.md) or the full [API & CLI Reference](api-reference.md).
+Next: [Writing Eggs](writing-eggs.md), [AI Agents Guide](ai-agents.md), or the full [API & CLI Reference](api-reference.md).

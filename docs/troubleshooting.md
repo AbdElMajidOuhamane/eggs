@@ -4,7 +4,7 @@ This page lists failure modes and limitations that follow directly from the curr
 
 ## Daemon Won't Start / Build Issues
 
-- **`io_uring unavailable`**: On Linux the default build uses `io_uring`. Rebuild `eggs` with `zig build -Doptimize=ReleaseFast -Dio_uring=false` (epoll) or relax the container seccomp profile. There is no runtime fallback.
+- **`io_uring unavailable`**: On Linux the default binary uses `io_uring`. Use the Linux `epoll` release binary, or pass `--security-opt seccomp=seccomp-iouring.json` in Docker. There is no runtime fallback.
 - **Argument errors**: Unknown flags, missing flag values, invalid numbers, duplicate apps, or too many apps print a short `error:` line with a `hint: run '<cmd> --help' ...` message and exit `1`. Deploy also errors if `--entry` is missing.
 - **`--help`**: Exits immediately after printing usage; arguments after `--help` are not parsed.
 

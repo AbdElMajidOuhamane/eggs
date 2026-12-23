@@ -60,8 +60,7 @@ export default {
 ```
 
 ```sh
-zig build -Doptimize=ReleaseFast
-./zig-out/bin/eggs --entry app.js --port 8787 --idle-ms 5000 --admin-token my-secret
+eggs --entry app.js --port 8787 --idle-ms 5000 --admin-token my-secret
 
 curl -s http://127.0.0.1:8787/eggs/user-1/   # {"id":"user-1","hits":1}
 curl -s http://127.0.0.1:8787/eggs/user-1/   # {"id":"user-1","hits":2}
@@ -86,9 +85,3 @@ curl -s http://127.0.0.1:8787/eggs/user-2/   # {"id":"user-2","hits":1}
 | [Deployment & S3 Sync](deployment-and-s3.md) | Reverse proxies, Linux sandboxing, S3/R2 lease + snapshot flow, peer forwarding, rolling deploy |
 | [Observability](observability.md) | Pretty TTY & JSONL log events, Prometheus metrics, stats fields, and live Egg listing |
 | [Troubleshooting](troubleshooting.md) | Failure statuses, S3/lease recovery, alarm caveats, deploy path issues |
-
-### Internals & Benchmarks
-| Document | What you'll learn |
-|---|---|
-| [Architecture](../ARCHITECTURE.md) | Internal Zig + `libxev` design, state machines, buffers, fixed-capacity invariants |
-| [Benchmarks (`eggs` vs `workerd`)](../bench/vs-workerd/README.md) | Reproducible SQLite actor benchmark harness & results |

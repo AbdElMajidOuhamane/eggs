@@ -112,7 +112,7 @@ reading_upstream ──▶ writing_client ──(upstream EOF)──▶ closing 
 - `matchRoute` checks `/_eggs/*` control routes, then `/apps/<app>/eggs/<id>`, then `/eggs/<id>`, then the `X-Egg-Id` header route. Path routes strip everything up to and including `<id>` as the forwarded target; if nothing remains the target is `/`.
 - `buildRewriteRequest` writes the rewritten request head into `write_buf`, copies original headers (skipping `Connection` for non-WebSockets), adds `X-Egg-Id` for path routes if absent, adds `X-Eggs-Forwarded: 1` for peer forwards, adds `Connection: close` for non-WebSockets, and appends any body bytes already in the read buffer.
 - Request body bytes still unread are streamed in ≤32 KB chunks (`streaming_req_body` ↔ `writing_req_body`) using `read_buf`. Unexpected EOF returns `400`.
-- Upstream responses are read into `write_buf` (≤64 KB chunks) and written to the client in `reading_upstream` ↔ `writing_client` until upstream EOF. Total response size is unbounded; only the chunk buffer is fixed. An empty upstream response returns `502`.
+- Upstream responses are read into `write_buf` (≤64 KB chunks) and written to the client in `reading_upstream` ↔ `writing_client` until upstream EOF. On the first upstream read (`!conn.sent_any_resp`), `armUpstreamRead` reserves `http.CONNECTION_CLOSE_HDR.len` bytes of headroom in `write_buf` and `onUpstreamRead` calls `http.injectConnectionClose` so forwarded responses always advertise `Connection: close` when missing (preventing HTTP/1.1 keep-alive clients from pooling a closed socket). Total response size is unbounded; only the chunk buffer is fixed. An empty upstream response returns `502`.
 - Keep-alive is only used for direct control/error responses (`is_direct_response`), capped at `MAX_KEEP_ALIVE_REQS = 128` reuses; proxied Egg responses force upstream `Connection: close` and the client connection is closed once the response completes.
 - WebSocket forwarding enters `tunneling` immediately after the upstream request head is written. Two concurrent read completions (`conn.comp` for client→upstream, `conn.up_comp` for upstream→client) copy raw bytes through `read_buf`/`write_buf`; each direction updates the Egg's `last_active_ms`. Either side closing/erroring closes both sockets.
 
@@ -232,6 +232,7 @@ Other methods/paths fall through to `mod.fetch(req, ctx)`. The bootstrapper wrap
 ```text
 eggs/
 ├── ARCHITECTURE.md           # This document
+├── LICENSE                   # Self-hosting binary license
 ├── Makefile                  # build, install, fmt, test, ci, fuzz, cov, doctor
 ├── README.md                 # Overview, benchmarks & quickstart
 ├── build.zig                 # Zig 0.17.1 build (eggs, fuzz, tests, -Dio_uring, -Dstrip)
@@ -254,7 +255,8 @@ eggs/
 ├── examples/
 │   ├── counter.js            # Stateful SQLite counter Egg
 │   ├── chat.js               # WebSocket + SQLite + alarm + streaming endpoints Egg
-│   └── kanban/               # Real-time multi-tenant Kanban workspace example
+│   ├── kanban/               # Real-time multi-tenant Kanban workspace example
+│   └── multi-agent/          # 3-agent (coordinator, researcher, writer) pipeline + verify.sh
 ├── runtime/
 │   └── egg_boot.js           # Fairyfly bootstrapper (SQLite WAL + WS + alarms + hibernate)
 ├── src/
