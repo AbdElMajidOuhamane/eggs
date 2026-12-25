@@ -1,0 +1,144 @@
+---
+title: Write an Egg
+description: Implement HTTP handlers, private SQLite persistence, WebSockets, and hibernation hooks in an Egg module.
+type: how-to
+audience: competent users
+---
+
+# Write an Egg
+
+This guide shows how to write an Egg module that handles HTTP requests, persists state in its private SQLite database, serves WebSockets, and cleans up before hibernation. For exact signatures and field tables, see the [Egg Runtime API reference](../reference/egg-runtime-api.md).
+
+**Prerequisites:** a running `eggs` binary and `ff` on `PATH`. See [Getting Started](../tutorials/getting-started.md).
+
+## 1. Export `fetch(req, ctx)`
+
+An Egg is a Fairyfly ESM module (`.js` or `.ts`, as supported by your `ff` binary) loaded by `runtime/egg_boot.js` inside an isolated `ff` process.
+
+```js
+export default {
+  async fetch(req, ctx) {
+    return Response.json({ id: ctx.id });
+  },
+};
+```
+
+A `fetch(req, ctx)` function is required on the default export object or directly on the module namespace. If it is missing, the bootstrapper logs an error, closes the database, and exits `1`.
+
+Run it with:
+
+```sh
+eggs --entry app.js --port 8787
+```
+
+**Success check:** `curl -s http://127.0.0.1:8787/eggs/alpha/` returns `{"id":"alpha"}`.
+
+## 2. Persist State with `ctx.db`
+
+`runtime/egg_boot.js` opens `<egg_dir>/egg.db` and configures WAL mode at boot. Use the synchronous `Database` API on `ctx.db`:
+
+```js
+ctx.db.execNoArgs(`CREATE TABLE IF NOT EXISTS items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL
+)`);
+
+ctx.db.exec("INSERT INTO items (name) VALUES (?)", [name]);
+const one = ctx.db.row("SELECT COUNT(*) AS total FROM items");
+const all = ctx.db.rows("SELECT id, name FROM items ORDER BY id ASC");
+```
+
+A typical module initializes its schema lazily:
+
+```js
+let schemaReady = false;
+
+function initSchema(db) {
+  if (schemaReady) return;
+  db.execNoArgs(`
+    CREATE TABLE IF NOT EXISTS items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL
+    )
+  `);
+  schemaReady = true;
+}
+
+export default {
+  async fetch(req, ctx) {
+    initSchema(ctx.db);
+
+    if (req.method === "POST") {
+      const { name } = req.json() ?? {};
+      ctx.db.exec("INSERT INTO items (name) VALUES (?)", [name ?? "untitled"]);
+      return Response.json({ ok: true }, { status: 201 });
+    }
+
+    const rows = ctx.db.rows("SELECT id, name FROM items ORDER BY id ASC");
+    return Response.json({ id: ctx.id, items: rows });
+  },
+};
+```
+
+Each Egg process has its own module state and its own `egg.db`. Module-level variables such as `schemaReady` reset when the process hibernates and re-hatches; the database file persists.
+
+> **Do not call `ctx.db.close()`** inside `fetch`, `onAlarm`, or WebSocket handlers. The bootstrapper owns the database lifetime and closes it during hibernation.
+
+## 3. Handle WebSockets
+
+Export `websocket` as either a static handler object or a factory `(ctx) => ({ open, message, close })`:
+
+```js
+const peers = new Set();
+
+export default {
+  websocket: (ctx) => ({
+    open(ws) {
+      peers.add(ws);
+    },
+    message(ws, data) {
+      for (const peer of peers) {
+        peer.send(`[${ctx.id}] ${data}`);
+      }
+    },
+    close(ws) {
+      peers.delete(ws);
+    },
+  }),
+
+  async fetch(req, ctx) {
+    return Response.json({ id: ctx.id, connected: peers.size });
+  },
+};
+```
+
+`eggs` preserves the `Connection` and `Upgrade` headers and switches to a bidirectional raw TCP tunnel after writing the upstream request, so the WebSocket handshake and frames pass through untouched.
+
+An open WebSocket counts as `in_flight`, so a warm Egg with active WebSocket connections will not idle-hibernate or complete a rolling deploy reload until those connections close.
+
+**Success check:** connect with `ff` using the snippet in [Getting Started](../tutorials/getting-started.md#3-run-multi-app-mode-http-websockets-alarms) and see messages delivered to peers.
+
+## 4. Handle Hibernation with `onHibernate`
+
+Optionally export `onHibernate(ctx)` to run cleanup right before checkpoint and exit:
+
+```js
+export default {
+  async fetch(req, ctx) {
+    return new Response("ok");
+  },
+
+  async onHibernate(ctx) {
+    // Keep this fast and non-throwing.
+  },
+};
+```
+
+On hibernation the bootstrapper calls `onHibernate`, runs `PRAGMA wal_checkpoint(TRUNCATE)`, closes the database, and exits `0`. If `onHibernate` throws, the remaining checkpoint/close steps are skipped and the error is logged — keep the hook non-throwing and never close the database yourself. See [Bootstrapper Endpoints](../reference/bootstrapper-endpoints.md#hibernation-sequence) for the exact sequence.
+
+## Related
+
+- [Egg Runtime API](../reference/egg-runtime-api.md) — `req`, `ctx`, module contract, and database details.
+- [Schedule Alarms](schedule-alarms.md) — durable wake-ups from JS and the control API.
+- [Configure Permissions and Sandboxing](configure-permissions.md) — network access and kernel guardrails.
+- [How `eggs` Works](../explanation/how-eggs-works.md) — isolation and lifecycle model.

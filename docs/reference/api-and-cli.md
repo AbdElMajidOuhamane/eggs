@@ -1,3 +1,9 @@
+---
+title: API & CLI Reference
+description: Exact routing, control API endpoints, status codes, and all eggs CLI flags.
+type: reference
+---
+
 # API & CLI Reference
 
 This reference describes what the current `eggs` implementation actually does: exact routes, query handling, auth scope, status codes, response shapes, and CLI parsing rules.
@@ -52,9 +58,9 @@ When `--admin-token <secret>` is set, these routes require `Authorization: Beare
 | Method & Path | Behavior |
 |---|---|
 | `GET /_eggs/health` | Returns `200 {"ok":true}`. Route matching ignores the method, so other methods hit the same handler. |
-| `GET /_eggs/stats` | Returns JSON counters (any method). |
-| `GET /_eggs/metrics` | Returns Prometheus text exposition (`Content-Type: text/plain; version=0.0.4; charset=utf-8`). |
-| `GET /_eggs/list` | Returns every non-`free` Egg slot (hatching, warm, or hibernating) as `{"eggs":[...]}`. Response is assembled in a fixed 8 KB buffer. |
+| `GET /_eggs/stats` | Returns JSON counters (any method). See [Stats JSON](observability.md#stats-json-get-_eggsstats). |
+| `GET /_eggs/metrics` | Returns Prometheus text exposition (`Content-Type: text/plain; version=0.0.4; charset=utf-8`). See [Prometheus Metrics](observability.md#prometheus-metrics-get-_eggsmetrics). |
+| `GET /_eggs/list` | Returns every non-`free` Egg slot (hatching, warm, or hibernating) as `{"eggs":[...]}`. See [Inspecting Live Eggs](observability.md#inspecting-live-eggs-get-_eggslist). |
 | `POST /_eggs/deploy?app=<name>&entry=<path>` | Registers/updates an app and performs a rolling reload. |
 | `POST /_eggs/hibernate/<id>` | Requests graceful hibernation of `<id>` in `default`. |
 | `POST /_eggs/apps/<app>/hibernate/<id>` | Requests graceful hibernation of `<id>` in `<app>`. |
@@ -64,63 +70,6 @@ When `--admin-token <secret>` is set, these routes require `Authorization: Beare
 | `DELETE /_eggs/apps/<app>/alarm/<id>` | Cancels an alarm for `<id>` in `<app>`. |
 
 The health, stats, metrics, and list routes do **not** check the HTTP method. Deploy and hibernate require `POST`; alarm routes accept `POST` (set) and `DELETE` (cancel), and other methods fall through to `404`.
-
-#### `GET /_eggs/stats`
-
-Returns all of these fields:
-
-```json
-{
-  "active_eggs": 0,
-  "max_eggs": 128,
-  "active_conns": 0,
-  "active_alarms": 0,
-  "requests_total": 0,
-  "spawns_total": 0,
-  "hibernations_total": 0,
-  "crashes_total": 0,
-  "alarms_fired_total": 0,
-  "s3_pulls_total": 0,
-  "s3_pushes_total": 0,
-  "s3_backups_total": 0,
-  "peer_forwards_total": 0,
-  "deploys_total": 0
-}
-```
-
-- `requests_total` increments after a request head parses successfully (including auth failures, `404`s, and control requests; parse errors do not increment it).
-- `s3_pulls_total` increments when a remote snapshot was found and written locally.
-- `s3_pushes_total` increments for each post-hibernate push attempt that reaches the upload call, including failed pushes (and when `egg.db` does not exist locally, since `pushSnapshot` returns silently).
-- `s3_backups_total` increments whenever `backupEgg`'s `pushSnapshot` call returns without error (including a silent no-op if `egg.db` does not exist locally).
-
-#### `GET /_eggs/metrics`
-
-Returns these 13 Prometheus metrics:
-
-- Gauges: `eggs_active_eggs`, `eggs_active_conns`, `eggs_active_alarms`
-- Counters: `eggs_requests_total`, `eggs_spawns_total`, `eggs_hibernations_total`, `eggs_crashes_total`, `eggs_alarms_fired_total`, `eggs_s3_pulls_total`, `eggs_s3_pushes_total`, `eggs_s3_backups_total`, `eggs_peer_forwards_total`, `eggs_deploys_total`
-
-#### `GET /_eggs/list`
-
-Returns one entry per non-`free` slot:
-
-```json
-{
-  "eggs": [
-    {
-      "app": "default",
-      "id": "alpha",
-      "state": "warm",
-      "port": 19000,
-      "pid": 12345,
-      "epoch": 1,
-      "in_flight": 0
-    }
-  ]
-}
-```
-
-`state` is one of `hatching`, `warm`, or `hibernating`. `pid`/`port`/`epoch` may be `0` while a hatch is still in progress, and `hibernating` entries remain visible until the process exits and the slot is reaped.
 
 #### `POST /_eggs/deploy`
 
@@ -238,3 +187,9 @@ Value flags accept both `--flag value` and `--flag=value`. Boolean flags must be
 | `-h, --help` | — | Prints usage and exits |
 
 The deploy CLI sends `POST /_eggs/deploy?app=<app>&entry=<entry> HTTP/1.1` without URL-encoding and parses the HTTP status code numerically. On `200`, it prints `✓ deployed '<app>' → <target>` (not the response body) and exits `0`. On `401`, it prints `✗ deploy failed (401): unauthorized — pass --token <secret>`. On other errors, it prints the status (if any) and trimmed response body, then exits `1`. It only accepts plain `http://` targets.
+
+## Related
+
+- [Egg Runtime API](egg-runtime-api.md) — module contract and `req`/`ctx`.
+- [Observability Reference](observability.md) — logs, metrics, stats, and live Egg listing.
+- [Limits and Defaults](limits-and-defaults.md) — capacity constants and storage layout.

@@ -243,15 +243,13 @@ eggs/
 │   └── eggs-mascot.png
 ├── bench/
 │   └── vs-workerd/           # Reproducible SQLite actor benchmark vs Cloudflare workerd
-├── docs/
-│   ├── index.md              # Documentation home
-│   ├── getting-started.md    # Build, run, local state, examples
-│   ├── writing-eggs.md       # Module contract, ctx/req, SQLite, WS, alarms, permissions
-│   ├── ai-agents.md          # Multi-agent guide, private SQLite memory, alarms, isolation
-│   ├── api-reference.md      # Routing, /_eggs endpoints, status codes, CLI flags
-│   ├── deployment-and-s3.md  # Reverse proxy, sandbox, S3 leases/snapshots, deploy, tuning
-│   ├── observability.md      # Pretty TTY & JSONL logs, metrics, stats, live Egg listing
-│   └── troubleshooting.md    # Failure modes, stale leases, alarm/deploy caveats
+├── docs/                     # Diátaxis-organized documentation
+│   ├── index.md              # Documentation home (links by user intent)
+│   ├── README.md             # Doc types, front matter, and templates
+│   ├── tutorials/            # Learning-oriented: getting-started, first AI agent
+│   ├── how-to/               # Task-oriented: write, alarms, permissions, deploy, S3, observe, troubleshoot
+│   ├── reference/            # Lookup-oriented: API/CLI, runtime API, bootstrapper, observability, limits
+│   └── explanation/          # Understanding-oriented: model, S3 leases, alarms, AI agent architecture
 ├── examples/
 │   ├── counter.js            # Stateful SQLite counter Egg
 │   ├── chat.js               # WebSocket + SQLite + alarm + streaming endpoints Egg

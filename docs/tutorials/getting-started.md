@@ -1,4 +1,13 @@
+---
+title: Getting Started
+description: Build eggs, run your first stateful Egg, and observe hatching, isolation, and hibernation.
+type: tutorial
+audience: beginners
+---
+
 # Getting Started
+
+In this tutorial you will install `eggs`, run a SQLite-backed counter Egg, hatch and hibernate it, inspect its state on disk, and run a multi-app setup with WebSockets and alarms.
 
 ## Installation
 
@@ -41,6 +50,8 @@ Start `eggs` with a 5-second idle hibernation timeout:
 eggs --entry counter.js --port 8787 --idle-ms 5000
 ```
 
+You should see the startup card with `listen http://127.0.0.1:8787` and the `default` app pointing at `counter.js`.
+
 In another terminal, test hatching, isolation, and hibernation:
 
 ```sh
@@ -74,6 +85,8 @@ sleep 0.2
 curl -s http://127.0.0.1:8787/eggs/alpha/count
 # {"id":"alpha","count":2}
 ```
+
+**Success check:** `alpha` and `beta` report independent counts, and `alpha` still returns `2` after hibernating and re-hatching.
 
 Requests that arrive while an Egg is briefly in state `hibernating` receive `503 {"error":"egg is hibernating, retry shortly"}`. Once the process exits and the next 100 ms sweep clears the slot, the next request hatches a fresh process.
 
@@ -120,7 +133,7 @@ released_ms=123456999
 state=hibernated
 ```
 
-With S3 sync enabled, an active `lease.json` and `egg.db` snapshot also exist remotely under `/<bucket>/eggs/<app>/<id>/` (the app segment is literally `default` for the default app). See [Deployment & S3 Sync](deployment-and-s3.md).
+With S3 sync enabled, an active `lease.json` and `egg.db` snapshot also exist remotely under `/<bucket>/eggs/<app>/<id>/` (the app segment is literally `default` for the default app). See [S3 Leases and Snapshots](../explanation/s3-leases-and-snapshots.md) and the [storage layout reference](../reference/limits-and-defaults.md#local-state-layout).
 
 ## 3. Run Multi-App Mode (HTTP + WebSockets + Alarms)
 
@@ -163,4 +176,11 @@ ws.onmessage = (e) => { console.log(e.data); ws.close(); };
 ' --allow-net=127.0.0.1:8787
 ```
 
-Next: [Writing Eggs](writing-eggs.md), [AI Agents Guide](ai-agents.md), or the full [API & CLI Reference](api-reference.md).
+**Success check:** the alarm fires and appears in the room history, and the WebSocket client receives a message back.
+
+## Next steps
+
+- [Write an Egg](../how-to/write-an-egg.md) — build your own HTTP + SQLite + WebSocket module.
+- [Build Your First AI Agent](build-your-first-ai-agent.md) — apply the same ideas to a stateful agent.
+- [How `eggs` Works](../explanation/how-eggs-works.md) — understand the actor and lifecycle model.
+- [API & CLI Reference](../reference/api-and-cli.md) — every route, status code, and flag.

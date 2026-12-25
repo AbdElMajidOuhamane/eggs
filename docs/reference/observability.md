@@ -1,6 +1,12 @@
-# Observability
+---
+title: Observability Reference
+description: Log event fields, Prometheus metrics, stats JSON, and live Egg list response shapes.
+type: reference
+---
 
-`eggs` exposes structured JSONL daemon events on `stderr`, Prometheus metrics at `GET /_eggs/metrics`, and JSON counters at `GET /_eggs/stats`.
+# Observability Reference
+
+`eggs` exposes structured JSONL daemon events on `stderr`, Prometheus metrics at `GET /_eggs/metrics`, JSON counters at `GET /_eggs/stats`, and live Egg state at `GET /_eggs/list`.
 
 ## Authentication
 
@@ -10,7 +16,7 @@ When `--admin-token <secret>` is set, `/_eggs/stats`, `/_eggs/metrics`, `/_eggs/
 Authorization: Bearer <secret>
 ```
 
-`/_eggs/health` stays public. See [API & CLI Reference](api-reference.md) for exact auth scope and error responses.
+`/_eggs/health` stays public. See [API & CLI Reference](api-and-cli.md#authentication) for exact auth scope and error responses.
 
 ## Structured JSONL & Pretty TTY Logs
 
@@ -97,6 +103,13 @@ Returns the same counters plus capacity fields and total connections/alarms:
 }
 ```
 
+Field semantics:
+
+- `requests_total` increments after a request head parses successfully (including auth failures, `404`s, and control requests; parse errors do not increment it).
+- `s3_pulls_total` increments when a remote snapshot was found and written locally.
+- `s3_pushes_total` increments for each post-hibernate push attempt that reaches the upload call, including failed pushes (and when `egg.db` does not exist locally, since `pushSnapshot` returns silently).
+- `s3_backups_total` increments whenever `backupEgg`'s `pushSnapshot` call returns without error (including a silent no-op if `egg.db` does not exist locally).
+
 The response is formatted into a fixed 768-byte buffer.
 
 ## Inspecting Live Eggs (`GET /_eggs/list`)
@@ -124,8 +137,15 @@ Returns all non-free slots, including `hatching` and still-exiting `hibernating`
 - `pid`: `0` before spawn or after process exit/clear.
 - `epoch`: remote lease epoch when S3 is enabled, otherwise local lease epoch.
 - `in_flight`: active proxied request/WebSocket count. Alarm dispatches and internal control calls do not increment it.
+- `pid`/`port`/`epoch` may be `0` while a hatch is still in progress, and `hibernating` entries remain visible until the process exits and the slot is reaped.
 - The list is assembled into a fixed 8 KB buffer, so very large numbers of slots may not all fit in one response.
 
 ## Rolling Deploys
 
-`POST /_eggs/deploy` and the `eggs deploy` CLI update an app entry path and mark/roll existing slots. See [Deployment & S3 Sync](deployment-and-s3.md#rolling-deploy) for the exact reload rules.
+`POST /_eggs/deploy` and the `eggs deploy` CLI update an app entry path and mark/roll existing slots. See [Deploy New Code](../how-to/deploy-new-code.md) for the reload rules.
+
+## Related
+
+- [Observe and Monitor](../how-to/observe-and-monitor.md) — task-focused setup steps.
+- [API & CLI Reference](api-and-cli.md) — endpoint responses and status codes.
+- [Alarm Lifecycle](../explanation/alarm-lifecycle.md) — counter semantics for alarms.

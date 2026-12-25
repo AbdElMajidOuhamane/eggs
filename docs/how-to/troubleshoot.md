@@ -1,14 +1,23 @@
-# Troubleshooting & Behavior Notes
+---
+title: Troubleshooting
+description: Diagnose startup, hatch, auth, S3, alarm, hibernation, and deploy failure modes.
+type: how-to
+audience: competent users
+---
 
-This page lists failure modes and limitations that follow directly from the current implementation.
+# Troubleshooting
 
-## Daemon Won't Start / Build Issues
+This page lists failure modes and limitations that follow directly from the current implementation, with what to check and where to find exact reference details.
+
+## Daemon Won't Start or Build Issues
 
 - **`io_uring unavailable`**: On Linux the default binary uses `io_uring`. Use the Linux `epoll` release binary, or pass `--security-opt seccomp=seccomp-iouring.json` in Docker. There is no runtime fallback.
 - **Argument errors**: Unknown flags, missing flag values, invalid numbers, duplicate apps, or too many apps print a short `error:` line with a `hint: run '<cmd> --help' ...` message and exit `1`. Deploy also errors if `--entry` is missing.
 - **`--help`**: Exits immediately after printing usage; arguments after `--help` are not parsed.
 
-## Hatch / Request Failures
+See [CLI Flags](../reference/api-and-cli.md#cli-flags-eggs) for accepted syntax and defaults.
+
+## Hatch and Request Failures
 
 | Symptom | Likely Cause / What the Code Does |
 |---|---|
@@ -28,13 +37,15 @@ This page lists failure modes and limitations that follow directly from the curr
 
 - **Host environment variables aren't visible inside Eggs**: `--allow-env` is fixed to `EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR`, and the daemon only forwards those plus `FF_WATCH_PARENT` and `PATH` to child processes. Secrets (such as API keys) cannot be passed via arbitrary environment variables.
 
+See [Proxy and Control Status Codes](../reference/api-and-cli.md#proxy-control-status-codes) for the complete status table.
+
 ## Admin Auth
 
 - `--admin-token` only checks `/_eggs/stats`, `/_eggs/metrics`, `/_eggs/list`, `/_eggs/deploy`, hibernate, and alarm control routes.
 - `/_eggs/health`, Egg routes (`/eggs/...`, `/apps/...`), and unmatched routes are not protected by `--admin-token`.
 - Header must be `Authorization: Bearer <token>`; token length must be 1..256 and match exactly.
 
-## S3 / R2 / MinIO Issues
+## S3, R2, and MinIO Issues
 
 - **S3 features inactive**: Both `--s3-endpoint` and `--s3-bucket` must be set. `--backup-ms` alone does nothing.
 - **No signing / `403`**: SigV4 is added only when **both** `--s3-access-key` and `--s3-secret-key` are set.
@@ -45,6 +56,8 @@ This page lists failure modes and limitations that follow directly from the curr
 - **Only `egg.db` is synced**: `-wal` and `-shm` are never uploaded. Periodic backups run `PRAGMA wal_checkpoint(PASSIVE)` fire-and-forget and immediately upload `egg.db`; `PASSIVE` does not guarantee the WAL has been fully merged, so use normal hibernation for a full `TRUNCATE` checkpoint or your own DB handling if you need strict durability.
 - **Hatch S3 error cleanup**: If a remote lease was acquired but snapshot pull or `ff` spawn then fails, the request returns `500`; the just-written active lease is not released by that error path, so the stale-lease behavior above can apply.
 
+See [S3 Leases and Snapshots](../explanation/s3-leases-and-snapshots.md) and [Sync State with S3](sync-state-with-s3.md).
+
 ## Alarms
 
 - **Alarms don't fire while Egg is hibernating**: If a due alarm is popped while the slot is in `hibernating` state, the code discards that alarm. Once the slot is reaped, new alarms can hatch the Egg as usual.
@@ -53,7 +66,9 @@ This page lists failure modes and limitations that follow directly from the curr
 - **Dispatch is at-most-once**: `alarms_fired_total` increments when popped; internal `POST /__eggs/alarm` failures are logged by the bootstrapper and not retried. At most 16 due alarms are processed per 100 ms sweep.
 - **Only warm/hatching/free Eggs get alarms**: if another node owns the lease, or slot allocation/spawn fails, the popped alarm is dropped.
 
-## Hibernation / Database Cautions
+See [Alarm Lifecycle](../explanation/alarm-lifecycle.md) and [Schedule and Handle Alarms](schedule-alarms.md).
+
+## Hibernation and Database Cautions
 
 - Do not call `ctx.db.close()` in handlers. The bootstrapper owns the database lifetime.
 - If `onHibernate(ctx)` throws, the bootstrapper logs `egg_boot: hibernate error`, skips `PRAGMA wal_checkpoint(TRUNCATE)` + `db.close()`, and still exits `0` after 5 ms. The daemon may then upload an un-checkpointed `egg.db`.
@@ -67,6 +82,10 @@ This page lists failure modes and limitations that follow directly from the curr
 - Query parameter values are not URL-encoded by `eggs deploy`, and the daemon's query parser does not URL-decode either. Avoid `&`, spaces, and other URL-special characters in entry paths sent via deploy (and verify that the literal path exists on the daemon).
 - `app` defaults to `default` if omitted; the daemon still validates that the entry exists before applying the reload.
 
+See [Deploy New Code](deploy-new-code.md).
+
 ## Internal Endpoints
 
 `eggs` forwards the rewritten path to the Egg. The bootstrapper handles `/__eggs/health`, `/__eggs/checkpoint`, `/__eggs/alarm`, and `/__eggs/hibernate` before calling your `fetch`. These routes are not protected by `--admin-token`, and Egg routes themselves are public unless you restrict them at a reverse proxy. If untrusted clients can reach Egg paths, avoid relying on `/__eggs/*` being hidden.
+
+See [Bootstrapper Endpoints](../reference/bootstrapper-endpoints.md).

@@ -1,3 +1,9 @@
+---
+title: eggs Documentation
+description: Documentation home for eggs, organized by user intent with Diátaxis.
+type: index
+---
+
 <p align="center">
   <img src="../assets/eggs-mascot.jpg" alt="Eggs mascot" width="160" />
   <br />
@@ -6,46 +12,7 @@
 
 # `eggs` Documentation
 
-`eggs` is a single-binary Zig + `libxev` stateful actor daemon built for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime.
-
-## How `eggs` Works
-
-In a traditional stateless backend, every request hits a shared server and contends on a shared database. `eggs` turns a Fairyfly module (`export default { fetch(req, ctx) }`) into **on-demand, OS-isolated, scale-to-zero stateful actors** — one per `(app, id)`:
-
-```text
-Client (HTTP / WebSocket)
-   │
-   ▼
-eggs daemon (Zig + libxev, < 1 MB)
-   ├── /eggs/<id>/... or /apps/<app>/eggs/<id>/... or X-Egg-Id header
-   ├── Checks local EggTable (and remote S3 lease.json if configured)
-   │     ├── Active lease owned by peer? ──▶ Forwards request to peer
-   │     ├── Cold? ────────────────────────▶ Optional S3 pull, spawns ff,
-   │     │                                    1 ms hatch_timer readiness probe
-   │     └── Warm? ────────────────────────▶ Proxies HTTP / streams / tunnels WS
-   │
-   ▼
-Isolated ff process (127.0.0.1:<port>)
-   ├── runtime/egg_boot.js opens <data_dir>/.../eggs/<id>/egg.db (WAL + NORMAL)
-   ├── Permissions/caps: --allow-read/write/net/env, --max-heap, --max-stack,
-   │   --cpu-budget, --max-log-bytes, --max-connections, Linux --simple-sandbox
-   └── On idle/control hibernate: optional onHibernate,
-       PRAGMA wal_checkpoint(TRUNCATE), db.close(), exit 0
-       Then daemon optionally uploads egg.db and marks remote lease hibernated
-```
-
-Core capabilities:
-
-- **Process-level isolation**: Each active Egg runs in its own `ff` OS process (QuickJS-ng) with deny-by-default permissions, resource caps, `FF_WATCH_PARENT` orphan cleanup, and Linux Landlock + seccomp-bpf (`--simple-sandbox`, enabled by default on Linux).
-- **Per-Egg SQLite database**: Every Egg gets its own `egg.db` opened in `WAL` mode (`synchronous = NORMAL`); state survives hibernation and syncs to S3/R2 when configured.
-- **HTTP, streaming & WebSockets**: Proxies HTTP/1.1 with `Content-Length` bodies up to 4 MB, streams arbitrary-size responses through fixed 32 KB/64 KB buffers, and tunnels WebSocket upgrades bidirectionally.
-- **Alarms**: `ctx.setAlarm(delayMs)` writes `<egg_dir>/alarm.txt`; the 100 ms sweep syncs and fires due alarms (max 16 per sweep), hatching cold Eggs for due alarms.
-- **Automatic hibernation**: Idle warm Eggs (`in_flight == 0` for `--idle-ms`, or manual hibernate) checkpoint, close SQLite, and exit `0` (saving 100% of RAM).
-- **Multi-app, multi-node & operations**: Up to 16 apps (`--entry` + up to 15 `--app` flags), S3/R2 CAS leases + snapshots, peer forwarding, rolling `eggs deploy`, TTY-aware pretty or JSONL logs (`--log-format`), and Prometheus metrics.
-
----
-
-## Quick Example
+`eggs` is a single-binary Zig + `libxev` stateful actor daemon built for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime. It turns a module (`export default { fetch(req, ctx) }`) into on-demand, OS-isolated, scale-to-zero stateful actors — one isolated `ff` process and private SQLite database per `(app, id)`.
 
 ```js
 // app.js
@@ -67,21 +34,52 @@ curl -s http://127.0.0.1:8787/eggs/user-1/   # {"id":"user-1","hits":2}
 curl -s http://127.0.0.1:8787/eggs/user-2/   # {"id":"user-2","hits":1}
 ```
 
----
+## Start Here
 
-## Guides
+New to `eggs`? Use these pages by what you need right now. Every page follows the [Diátaxis framework](https://diataxis.fr/) and is tagged in its front matter as a tutorial, how-to guide, reference, or explanation.
 
-### Start Here
-| Document | What you'll learn |
+### Tutorials — "I want to learn"
+
+| Document | What you'll do |
 |---|---|
-| [Getting Started](getting-started.md) | Build `eggs`, run single/multi-app examples, test HTTP, WebSockets, alarms, and hibernation |
-| [Writing Eggs](writing-eggs.md) | Module contract, `req`/`ctx`, SQLite, WebSockets, durable alarms, hooks, and permissions |
-| [AI Agents Guide](ai-agents.md) | Multi-agent architecture, private SQLite memory, alarms, `--allow-net`, and Docker |
+| [Getting Started](tutorials/getting-started.md) | Install `eggs`, run a counter Egg, inspect local state, and try multi-app mode with WebSockets and alarms |
+| [Build Your First AI Agent](tutorials/build-your-first-ai-agent.md) | Write, run, chat with, and schedule wake-ups for a stateful agent |
 
-### Build, Operate & Reference
-| Document | What you'll learn |
+### How-to Guides — "I need to do something"
+
+| Document | Task |
 |---|---|
-| [API & CLI Reference](api-reference.md) | Exact routing, `/_eggs/*` control endpoints, status codes, metrics, and all CLI flags |
-| [Deployment & S3 Sync](deployment-and-s3.md) | Reverse proxies, Linux sandboxing, S3/R2 lease + snapshot flow, peer forwarding, rolling deploy |
-| [Observability](observability.md) | Pretty TTY & JSONL log events, Prometheus metrics, stats fields, and live Egg listing |
-| [Troubleshooting](troubleshooting.md) | Failure statuses, S3/lease recovery, alarm caveats, deploy path issues |
+| [Write an Egg](how-to/write-an-egg.md) | Handle HTTP, persist state with SQLite, serve WebSockets, and add a hibernation hook |
+| [Schedule and Handle Alarms](how-to/schedule-alarms.md) | Schedule, handle, and cancel durable alarms from JS and the control API |
+| [Configure Permissions and Sandboxing](how-to/configure-permissions.md) | Scope outbound network access, secrets, resource caps, and Linux sandboxing |
+| [Build Multi-Agent Apps](how-to/build-multi-agent-apps.md) | Register specialist agents, coordinate them, and run in production |
+| [Deploy Behind a Reverse Proxy](how-to/deploy-behind-a-proxy.md) | Terminate TLS and forward HTTP/WebSocket traffic with Caddy or Nginx |
+| [Deploy New Code](how-to/deploy-new-code.md) | Roll out a new entry path with `eggs deploy` |
+| [Sync State with S3](how-to/sync-state-with-s3.md) | Enable S3/R2/MinIO snapshots, backups, and multi-node leases |
+| [Observe and Monitor](how-to/observe-and-monitor.md) | Configure logs, scrape metrics, and inspect stats and live Eggs |
+| [Troubleshooting](how-to/troubleshoot.md) | Diagnose startup, hatch, auth, S3, alarm, hibernation, and deploy failures |
+
+### Reference — "I need specifics"
+
+| Document | Contents |
+|---|---|
+| [API & CLI Reference](reference/api-and-cli.md) | Routing, `/_eggs/*` control endpoints, status codes, and all CLI flags |
+| [Egg Runtime API](reference/egg-runtime-api.md) | Module contract, `req`/`ctx`, SQLite, WebSocket, and hook behavior |
+| [Bootstrapper Endpoints](reference/bootstrapper-endpoints.md) | Internal `/__eggs/*` routes and the hibernation sequence |
+| [Observability Reference](reference/observability.md) | Log event fields, Prometheus metrics, stats JSON, live Egg list |
+| [Limits and Defaults](reference/limits-and-defaults.md) | On-disk and S3 layout, capacity constants, buffers, and timeouts |
+
+### Explanation — "I want to understand why"
+
+| Document | Topic |
+|---|---|
+| [How `eggs` Works](explanation/how-eggs-works.md) | Actor model, process isolation, lifecycle states |
+| [S3 Leases and Snapshots](explanation/s3-leases-and-snapshots.md) | Hatch leases, cross-node forwarding, post-hibernate pushes, backups |
+| [Alarm Lifecycle](explanation/alarm-lifecycle.md) | Sweep timer, dispatch rules, persistence, and delivery guarantees |
+| [AI Agent Architecture](explanation/ai-agent-architecture.md) | Why the actor model fits agents, secrets isolation, scale model |
+| [Architecture (internals)](../ARCHITECTURE.md) | Zig + `libxev` internals, `ConnState`, SoA tables, fixed-capacity invariants |
+
+## More
+
+- [Benchmarks (`eggs` vs `workerd`)](../bench/vs-workerd/README.md) — reproducible SQLite actor benchmark suite.
+- [Writing documentation](README.md) — how these docs are organized and templates for new pages.

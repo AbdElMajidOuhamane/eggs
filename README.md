@@ -8,8 +8,8 @@
 
 <p>
   <a href="docs/index.md">Documentation</a> ·
-  <a href="docs/getting-started.md">Quickstart</a> ·
-  <a href="docs/ai-agents.md">AI Agents</a> ·
+  <a href="docs/tutorials/getting-started.md">Quickstart</a> ·
+  <a href="docs/tutorials/build-your-first-ai-agent.md">AI Agents</a> ·
   <a href="bench/vs-workerd/README.md">Benchmarks</a> ·
   <a href="ARCHITECTURE.md">Architecture</a> ·
   <a href="LICENSE">License</a>
@@ -120,32 +120,55 @@ docker run --rm --security-opt seccomp=bench/vs-workerd/seccomp-iouring.json ...
 
 ## Built for Stateful AI Agents
 
-`eggs` maps 1-to-1 to stateful AI agents: each agent ID gets its own isolated process, private SQLite conversation/tool memory (`ctx.db`), WebSocket streaming, and `ctx.setAlarm()` for autonomous background follow-ups — hibernating to 0 RAM between turns. Try the runnable 3-agent pipeline in [examples/multi-agent](examples/multi-agent/README.md) or read the [AI Agents Guide](docs/ai-agents.md).
+`eggs` maps 1-to-1 to stateful AI agents: each agent ID gets its own isolated process, private SQLite conversation/tool memory (`ctx.db`), WebSocket streaming, and `ctx.setAlarm()` for autonomous background follow-ups — hibernating to 0 RAM between turns. Try the runnable 3-agent pipeline in [examples/multi-agent](examples/multi-agent/README.md), the [AI agent tutorial](docs/tutorials/build-your-first-ai-agent.md), or the [multi-agent how-to guide](docs/how-to/build-multi-agent-apps.md).
 
 ---
 
 ## Documentation
 
-### Start Here
-| Guide | Description |
-|---|---|
-| [Documentation Index](docs/index.md) | Overview, architecture diagram, and guide map |
-| [Getting Started](docs/getting-started.md) | Build, run examples, inspect local state, test HTTP/WebSockets/hibernation |
-| [Writing Eggs](docs/writing-eggs.md) | Module contract, `req`/`ctx`, SQLite, WebSockets, `onAlarm`, `onHibernate`, permissions |
-| [AI Agents Guide](docs/ai-agents.md) | Multi-agent setup, private SQLite memory, alarms, `--allow-net`, and scaling |
+Docs follow the [Diátaxis framework](https://diataxis.fr/) and are grouped by what you need: [Documentation Index](docs/index.md).
 
-### Build, Operate & Reference
+### Tutorials — "I want to learn"
 | Guide | Description |
 |---|---|
-| [API & CLI Reference](docs/api-reference.md) | Routing, `/_eggs/*` endpoints, status codes, and all CLI flags |
-| [Deployment & S3 Sync](docs/deployment-and-s3.md) | Caddy/Nginx, Linux sandbox, S3/R2 leases + snapshots, peer forwarding, deploy |
-| [Observability](docs/observability.md) | Pretty TTY & JSONL log events, Prometheus metrics, stats JSON |
-| [Troubleshooting](docs/troubleshooting.md) | Failure modes, stale leases, alarm caveats, deploy/S3 issues |
+| [Getting Started](docs/tutorials/getting-started.md) | Build, run examples, inspect local state, test HTTP/WebSockets/hibernation |
+| [Build Your First AI Agent](docs/tutorials/build-your-first-ai-agent.md) | Write, run, chat with, and schedule wake-ups for a stateful agent |
 
-### Internals & Benchmarks
+### How-to Guides — "I need to do something"
 | Guide | Description |
 |---|---|
-| [Architecture](ARCHITECTURE.md) | Zig + `libxev` internals, `ConnState` machine, SoA tables, fixed-capacity invariants |
+| [Write an Egg](docs/how-to/write-an-egg.md) | Module contract, SQLite, WebSockets, and `onHibernate` in practice |
+| [Schedule and Handle Alarms](docs/how-to/schedule-alarms.md) | Durable alarms from JS and the control API |
+| [Configure Permissions and Sandboxing](docs/how-to/configure-permissions.md) | `--allow-net`, secrets isolation, resource caps, Linux sandboxing |
+| [Build Multi-Agent Apps](docs/how-to/build-multi-agent-apps.md) | Specialist agent apps, coordination, `--allow-net`, and production notes |
+| [Deploy Behind a Reverse Proxy](docs/how-to/deploy-behind-a-proxy.md) | Caddy/Nginx TLS termination for HTTP and WebSockets |
+| [Deploy New Code](docs/how-to/deploy-new-code.md) | Rolling reloads with `eggs deploy` |
+| [Sync State with S3](docs/how-to/sync-state-with-s3.md) | S3/R2 snapshots, backups, and multi-node leases |
+| [Observe and Monitor](docs/how-to/observe-and-monitor.md) | Pretty TTY & JSONL logs, Prometheus metrics, stats JSON |
+| [Troubleshooting](docs/how-to/troubleshoot.md) | Failure modes, stale leases, alarm caveats, deploy/S3 issues |
+
+### Reference — "I need specifics"
+| Guide | Description |
+|---|---|
+| [API & CLI Reference](docs/reference/api-and-cli.md) | Routing, `/_eggs/*` endpoints, status codes, and all CLI flags |
+| [Egg Runtime API](docs/reference/egg-runtime-api.md) | Module contract, `req`/`ctx`, SQLite, WebSocket, and hook behavior |
+| [Bootstrapper Endpoints](docs/reference/bootstrapper-endpoints.md) | Internal `/__eggs/*` routes and hibernation sequence |
+| [Observability Reference](docs/reference/observability.md) | Log event fields, Prometheus metrics, stats JSON, live Egg list |
+| [Limits and Defaults](docs/reference/limits-and-defaults.md) | On-disk/S3 layout, capacity constants, buffers, timeouts |
+
+### Explanation — "I want to understand why"
+| Guide | Description |
+|---|---|
+| [How `eggs` Works](docs/explanation/how-eggs-works.md) | Actor model, process isolation, lifecycle states |
+| [S3 Leases and Snapshots](docs/explanation/s3-leases-and-snapshots.md) | Hatch leases, cross-node forwarding, snapshots, backups |
+| [Alarm Lifecycle](docs/explanation/alarm-lifecycle.md) | Sweep timer, dispatch, persistence, delivery guarantees |
+| [AI Agent Architecture](docs/explanation/ai-agent-architecture.md) | Why the actor model fits agents, secrets isolation, scaling |
+| [Architecture (internals)](ARCHITECTURE.md) | Zig + `libxev` internals, `ConnState` machine, SoA tables, fixed-capacity invariants |
+
+### More
+| Guide | Description |
+|---|---|
+| [Writing Documentation](docs/README.md) | How the docs follow Diátaxis and templates for new pages |
 | [Benchmarks (`eggs` vs `workerd`)](bench/vs-workerd/README.md) | Reproducible SQLite actor benchmark suite |
 
 ---
