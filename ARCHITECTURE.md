@@ -27,27 +27,32 @@
 There are no V8 isolates. Each active Egg runs in its own `ff` process. The daemon spawns `ff` with this argv shape (`src/lifecycle/egg_table.zig`):
 
 ```text
-ff <resolved_boot_js>
-  --allow-read=<egg_dir>,<resolved_entry_dir>,<resolved_boot_dir>
-  --allow-write=<egg_dir>
+ff
+  --allow-read=<resolved_egg_dir>,<resolved_entry_dir>,<resolved_boot_dir>
+  --allow-write=<resolved_egg_dir>
   --allow-net=127.0.0.1:<port>[,<extra --allow-net value>]
-  --allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR
+  --allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR,EGG_INTERNAL_TOKEN
   --max-heap=<cfg.max_heap>
   --max-stack=<cfg.max_stack>
   --cpu-budget=<cfg.cpu_budget_ms>
   --max-log-bytes=<cfg.max_log_bytes>
   --max-connections=<cfg.max_connections>
+  [--worker-heap=<cfg.worker_heap>]
+  [--wall-timeout=<cfg.wall_timeout_ms>]
+  [--deny-net=<cfg.deny_net>]
   [--deny-private-net]
   [--simple-sandbox]   # only if Linux and not --no-sandbox
+  <resolved_boot_js>
 ```
 
 | Mechanism | Behavior |
 |---|---|
-| `--allow-read` | Only the Egg directory, resolved app module directory, and bootstrapper directory |
-| `--allow-write` | Only the Egg directory (`egg.db`, sidecars, `alarm.txt`, temp files) |
+| `--allow-read` | Only the canonicalized Egg directory, resolved app module directory, and bootstrapper directory |
+| `--allow-write` | Only the canonicalized Egg directory (`egg.db`, sidecars, `alarm.txt`, temp files) |
 | `--allow-net` | Only the assigned `127.0.0.1:<port>` plus optional `--allow-net` scopes |
-| `--allow-env` | Only `EGG_ID`, `EGG_PORT`, `EGG_DB`, `EGG_ENTRY`, `EGG_DIR` are readable via `--allow-env`; the child environment map contains those plus `FF_WATCH_PARENT` and `PATH` (if set on daemon) |
-| Caps | `--max-heap` (default `32MB`), `--max-stack` (`1MB`), `--cpu-budget` (`500` ms), `--max-log-bytes` (`1MB`), `--max-connections` (`64`) |
+| `--deny-net` | Optional `--deny-net=<hosts>` forwarded before `<resolved_boot_js>` |
+| `--allow-env` | Only `EGG_ID`, `EGG_PORT`, `EGG_DB`, `EGG_ENTRY`, `EGG_DIR`, `EGG_INTERNAL_TOKEN` are readable via `--allow-env`; the child environment map contains those plus `FF_WATCH_PARENT` and `PATH` (if set on daemon) |
+| Caps | `--max-heap` (default `32MB`), `--max-stack` (`1MB`), `--cpu-budget` (`500` ms), `--max-log-bytes` (`1MB`), `--max-connections` (`64`), plus optional `--worker-heap` and `--wall-timeout` |
 | `--simple-sandbox` | Passed by default on Linux only; `--no-sandbox` disables it. Never passed on non-Linux |
 | `FF_WATCH_PARENT` | Set to daemon PID so Fairyfly's parent watch can terminate the child if `eggs` disappears |
 | I/O | `stdin` ignored; `stdout`/`stderr` inherited from daemon |

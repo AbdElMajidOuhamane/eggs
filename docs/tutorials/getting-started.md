@@ -11,7 +11,7 @@ In this tutorial you will install `eggs`, run a SQLite-backed counter Egg, hatch
 
 ## Installation
 
-1. **Install Fairyfly (`ff` 0.5.0+)** on `PATH` (or pass `--ff-bin /path/to/ff`):
+1. **Install Fairyfly (`ff` 0.6.0+)** on `PATH` (or pass `--ff-bin /path/to/ff`):
    ```sh
    curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/ff/main/install.sh | sh
    ```

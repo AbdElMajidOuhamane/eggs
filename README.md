@@ -56,7 +56,7 @@ See [bench/vs-workerd](bench/vs-workerd/README.md) to reproduce locally or in Do
 ### Prerequisites
 
 - **Zig 0.17.1**
-- **Fairyfly (`ff` 0.5.0+)** on `PATH` (or pass `--ff-bin /path/to/ff`)
+- **Fairyfly (`ff` 0.6.0+)** on `PATH` (or pass `--ff-bin /path/to/ff`)
 
 ### Build & Test
 
