@@ -114,31 +114,19 @@ pub fn acquireRemoteLease(
         return StorageError.HttpError;
     }
 
-    var adv_buf: [128]u8 = undefined;
-    const adv_addr = cfg.formatAdvertiseAddr(&adv_buf);
-
     const next_epoch = prev_epoch + 1;
+
     var payload_buf: [384]u8 = undefined;
-    const payload = try std.fmt.bufPrint(
-        &payload_buf,
-        "{{\"epoch\":{d},\"node\":\"{s}\",\"addr\":\"{s}\",\"pid\":{d},\"acquired_ms\":{d},\"state\":\"active\"}}",
-        .{ next_epoch, cfg.node_id, adv_addr, owner_pid, now_ms },
-    );
+    const payload = try formatLeasePayload(&payload_buf, cfg, next_epoch, owner_pid, now_ms);
 
     const if_none_match: ?[]const u8 = if (prev_etag == null) "*" else null;
     const put_res = try doS3Request(io, allocator, cfg, "PUT", obj_path, payload, prev_etag, if_none_match);
     defer allocator.free(put_res.body);
 
     if (put_res.status == 412 or put_res.status == 409) {
-        // Race lost: check if a peer now owns it so we can forward cleanly.
-        if (doS3Request(io, allocator, cfg, "GET", obj_path, "", null, null)) |reget| {
-            defer allocator.free(reget.body);
-            if (reget.status == 200) {
-                if (checkPeerOwner(reget.body, cfg.node_id)) |peer| {
-                    return .{ .owned_by_peer = peer };
-                }
-            }
-        } else |_| {}
+        if (resolveLeaseConflict(io, allocator, cfg, obj_path)) |peer| {
+            return .{ .owned_by_peer = peer };
+        }
         return StorageError.LeaseConflict;
     }
     if (put_res.status < 200 or put_res.status >= 300) {
@@ -154,6 +142,36 @@ pub fn acquireRemoteLease(
         @memcpy(out.etag[0..put_res.etag_len], put_res.etag[0..put_res.etag_len]);
     }
     return .{ .acquired = out };
+}
+
+fn formatLeasePayload(
+    out: []u8,
+    cfg: config.Config,
+    epoch: u64,
+    owner_pid: i32,
+    now_ms: i64,
+) ![]const u8 {
+    var adv_buf: [128]u8 = undefined;
+    const adv_addr = cfg.formatAdvertiseAddr(&adv_buf);
+    return std.fmt.bufPrint(
+        out,
+        "{{\"epoch\":{d},\"node\":\"{s}\",\"addr\":\"{s}\",\"pid\":{d},\"acquired_ms\":{d},\"state\":\"active\"}}",
+        .{ epoch, cfg.node_id, adv_addr, owner_pid, now_ms },
+    );
+}
+
+fn resolveLeaseConflict(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    obj_path: []const u8,
+) ?PeerOwner {
+    const reget = doS3Request(io, allocator, cfg, "GET", obj_path, "", null, null) catch return null;
+    defer allocator.free(reget.body);
+    if (reget.status == 200) {
+        return checkPeerOwner(reget.body, cfg.node_id);
+    }
+    return null;
 }
 
 pub fn releaseRemoteLease(
@@ -262,6 +280,132 @@ const S3Response = struct {
     body: []u8,
 };
 
+fn buildS3RequestHead(
+    out: []u8,
+    cfg: config.Config,
+    ep: Endpoint,
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+    if_match: ?[]const u8,
+    if_none_match: ?[]const u8,
+) !usize {
+    var payload_hash_hex: [64]u8 = undefined;
+    sha256Hex(body, &payload_hash_hex);
+    var amz_date: [16]u8 = undefined;
+    formatAmzDate(&amz_date);
+
+    var host_hdr_buf: [128]u8 = undefined;
+    const host_hdr = if ((ep.use_tls and ep.port == 443) or (!ep.use_tls and ep.port == 80))
+        try std.fmt.bufPrint(&host_hdr_buf, "{s}", .{ep.host})
+    else
+        try std.fmt.bufPrint(&host_hdr_buf, "{s}:{d}", .{ ep.host, ep.port });
+
+    var auth_buf: [512]u8 = undefined;
+    var auth_hdr: ?[]const u8 = null;
+    if (cfg.s3_access_key) |ak| {
+        if (cfg.s3_secret_key) |sk| {
+            auth_hdr = try signSigV4(&auth_buf, method, path, host_hdr, &amz_date, &payload_hash_hex, cfg.s3_region, ak, sk);
+        }
+    }
+
+    var pos: usize = 0;
+    const l1 = try std.fmt.bufPrint(
+        out[pos..],
+        "{s} {s} HTTP/1.1\r\nHost: {s}\r\nContent-Length: {d}\r\nx-amz-date: {s}\r\nx-amz-content-sha256: {s}\r\nConnection: close\r\n",
+        .{ method, path, host_hdr, body.len, &amz_date, &payload_hash_hex },
+    );
+    pos += l1.len;
+    if (if_match) |em| pos += (try std.fmt.bufPrint(out[pos..], "If-Match: {s}\r\n", .{em})).len;
+    if (if_none_match) |enm| pos += (try std.fmt.bufPrint(out[pos..], "If-None-Match: {s}\r\n", .{enm})).len;
+    if (auth_hdr) |ah| pos += (try std.fmt.bufPrint(out[pos..], "Authorization: {s}\r\n", .{ah})).len;
+    @memcpy(out[pos .. pos + 2], "\r\n");
+    return pos + 2;
+}
+
+fn readS3Tls(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    ep: Endpoint,
+    stream: std.Io.net.Stream,
+    req_head: []const u8,
+    body: []const u8,
+    resp_buf: *std.ArrayList(u8),
+) !void {
+    const tls_in_buf = try allocator.alloc(u8, TlsClient.min_buffer_len);
+    defer allocator.free(tls_in_buf);
+    const tls_out_buf = try allocator.alloc(u8, TlsClient.min_buffer_len);
+    defer allocator.free(tls_out_buf);
+    const tls_rbuf = try allocator.alloc(u8, TlsClient.min_buffer_len);
+    defer allocator.free(tls_rbuf);
+    const tls_wbuf = try allocator.alloc(u8, TlsClient.min_buffer_len);
+    defer allocator.free(tls_wbuf);
+
+    var tcp_r = stream.reader(io, tls_in_buf);
+    var tcp_w = stream.writer(io, tls_out_buf);
+    var ca_bundle: std.crypto.Certificate.Bundle = .empty;
+    defer ca_bundle.deinit(allocator);
+    var ca_lock: std.Io.RwLock = .init;
+    const now_ts = std.Io.Clock.real.now(io);
+    if (!cfg.s3_insecure_tls) try ca_bundle.rescan(allocator, io, now_ts);
+
+    var entropy: [TlsClient.Options.entropy_len]u8 = undefined;
+    io.random(&entropy);
+    var tls_client = try TlsClient.init(&tcp_r.interface, &tcp_w.interface, .{
+        .host = if (cfg.s3_insecure_tls) .no_verification else .{ .explicit = ep.host },
+        .ca = if (cfg.s3_insecure_tls) .no_verification else .{ .bundle = .{ .gpa = allocator, .io = io, .lock = &ca_lock, .bundle = &ca_bundle } },
+        .read_buffer = tls_rbuf,
+        .write_buffer = tls_wbuf,
+        .entropy = &entropy,
+        .realtime_now = now_ts,
+        .allow_truncation_attacks = true,
+    });
+
+    try tls_client.writer.writeAll(req_head);
+    if (body.len > 0) try tls_client.writer.writeAll(body);
+    try tls_client.writer.flush();
+    try tcp_w.interface.flush();
+
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = tls_client.reader.readSliceShort(&chunk) catch break;
+        if (n == 0) break;
+        if (resp_buf.items.len + n > config.MAX_SNAPSHOT_BYTES + 8192) return StorageError.ResponseTooLarge;
+        try resp_buf.appendSlice(allocator, chunk[0..n]);
+    }
+}
+
+fn parseS3Response(allocator: std.mem.Allocator, raw: []const u8) !S3Response {
+    const sep = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return StorageError.HttpError;
+    const head = raw[0..sep];
+    const resp_body = try allocator.dupe(u8, raw[sep + 4 ..]);
+
+    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
+    const status_line = head[0..line_end];
+    const sp1 = std.mem.indexOfScalar(u8, status_line, ' ') orelse return StorageError.HttpError;
+    const after_sp1 = status_line[sp1 + 1 ..];
+    const sp2 = std.mem.indexOfScalar(u8, after_sp1, ' ') orelse after_sp1.len;
+    const status = std.fmt.parseInt(u16, after_sp1[0..sp2], 10) catch return StorageError.HttpError;
+
+    var out: S3Response = .{ .status = status, .etag = undefined, .etag_len = 0, .body = resp_body };
+    var hpos: usize = if (line_end < head.len) line_end + 2 else head.len;
+    while (hpos < head.len) {
+        const next_rel = std.mem.indexOf(u8, head[hpos..], "\r\n");
+        const line = if (next_rel) |rel| head[hpos .. hpos + rel] else head[hpos..];
+        hpos += if (next_rel) |rel| rel + 2 else head.len - hpos;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "etag")) {
+            const len = @min(value.len, MAX_ETAG_LEN);
+            @memcpy(out.etag[0..len], value[0..len]);
+            out.etag_len = @intCast(len);
+        }
+    }
+    return out;
+}
+
 fn doS3Request(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -277,121 +421,18 @@ fn doS3Request(
     const stream = try addr.connect(io, .{ .mode = .stream });
     defer stream.close(io);
 
-    var payload_hash_hex: [64]u8 = undefined;
-    sha256Hex(body, &payload_hash_hex);
-
-    var amz_date: [16]u8 = undefined;
-    formatAmzDate(&amz_date);
-
-    var host_hdr_buf: [128]u8 = undefined;
-    const host_hdr = if ((ep.use_tls and ep.port == 443) or (!ep.use_tls and ep.port == 80))
-        try std.fmt.bufPrint(&host_hdr_buf, "{s}", .{ep.host})
-    else
-        try std.fmt.bufPrint(&host_hdr_buf, "{s}:{d}", .{ ep.host, ep.port });
-
-    var auth_buf: [512]u8 = undefined;
-    var auth_hdr: ?[]const u8 = null;
-    if (cfg.s3_access_key) |ak| {
-        if (cfg.s3_secret_key) |sk| {
-            auth_hdr = try signSigV4(
-                &auth_buf,
-                method,
-                path,
-                host_hdr,
-                &amz_date,
-                &payload_hash_hex,
-                cfg.s3_region,
-                ak,
-                sk,
-            );
-        }
-    }
-
     var req_head_buf: [2048]u8 = undefined;
-    var pos: usize = 0;
-    const l1 = try std.fmt.bufPrint(
-        req_head_buf[pos..],
-        "{s} {s} HTTP/1.1\r\nHost: {s}\r\nContent-Length: {d}\r\nx-amz-date: {s}\r\nx-amz-content-sha256: {s}\r\nConnection: close\r\n",
-        .{ method, path, host_hdr, body.len, &amz_date, &payload_hash_hex },
-    );
-    pos += l1.len;
-
-    if (if_match) |em| {
-        const l = try std.fmt.bufPrint(req_head_buf[pos..], "If-Match: {s}\r\n", .{em});
-        pos += l.len;
-    }
-    if (if_none_match) |enm| {
-        const l = try std.fmt.bufPrint(req_head_buf[pos..], "If-None-Match: {s}\r\n", .{enm});
-        pos += l.len;
-    }
-    if (auth_hdr) |ah| {
-        const l = try std.fmt.bufPrint(req_head_buf[pos..], "Authorization: {s}\r\n", .{ah});
-        pos += l.len;
-    }
-    @memcpy(req_head_buf[pos .. pos + 2], "\r\n");
-    pos += 2;
+    const head_len = try buildS3RequestHead(&req_head_buf, cfg, ep, method, path, body, if_match, if_none_match);
 
     var resp_buf: std.ArrayList(u8) = .empty;
     defer resp_buf.deinit(allocator);
 
     if (ep.use_tls) {
-        const tls_in_buf = try allocator.alloc(u8, TlsClient.min_buffer_len);
-        defer allocator.free(tls_in_buf);
-        const tls_out_buf = try allocator.alloc(u8, TlsClient.min_buffer_len);
-        defer allocator.free(tls_out_buf);
-        const tls_rbuf = try allocator.alloc(u8, TlsClient.min_buffer_len);
-        defer allocator.free(tls_rbuf);
-        const tls_wbuf = try allocator.alloc(u8, TlsClient.min_buffer_len);
-        defer allocator.free(tls_wbuf);
-
-        var tcp_r = stream.reader(io, tls_in_buf);
-        var tcp_w = stream.writer(io, tls_out_buf);
-
-        var ca_bundle: std.crypto.Certificate.Bundle = .empty;
-        defer ca_bundle.deinit(allocator);
-        var ca_lock: std.Io.RwLock = .init;
-        const now_ts = std.Io.Clock.real.now(io);
-
-        if (!cfg.s3_insecure_tls) {
-            try ca_bundle.rescan(allocator, io, now_ts);
-        }
-
-        var entropy: [TlsClient.Options.entropy_len]u8 = undefined;
-        io.random(&entropy);
-
-        var tls_client = try TlsClient.init(&tcp_r.interface, &tcp_w.interface, .{
-            .host = if (cfg.s3_insecure_tls) .no_verification else .{ .explicit = ep.host },
-            .ca = if (cfg.s3_insecure_tls) .no_verification else .{ .bundle = .{
-                .gpa = allocator,
-                .io = io,
-                .lock = &ca_lock,
-                .bundle = &ca_bundle,
-            } },
-            .read_buffer = tls_rbuf,
-            .write_buffer = tls_wbuf,
-            .entropy = &entropy,
-            .realtime_now = now_ts,
-            .allow_truncation_attacks = true,
-        });
-
-        try tls_client.writer.writeAll(req_head_buf[0..pos]);
-        if (body.len > 0) try tls_client.writer.writeAll(body);
-        try tls_client.writer.flush();
-        try tcp_w.interface.flush();
-
-        var chunk: [4096]u8 = undefined;
-        while (true) {
-            const n = tls_client.reader.readSliceShort(&chunk) catch break;
-            if (n == 0) break;
-            if (resp_buf.items.len + n > config.MAX_SNAPSHOT_BYTES + 8192) {
-                return StorageError.ResponseTooLarge;
-            }
-            try resp_buf.appendSlice(allocator, chunk[0..n]);
-        }
+        try readS3Tls(io, allocator, cfg, ep, stream, req_head_buf[0..head_len], body, &resp_buf);
     } else {
         var wbuf: [4096]u8 = undefined;
         var w = stream.writer(io, &wbuf);
-        try w.interface.writeAll(req_head_buf[0..pos]);
+        try w.interface.writeAll(req_head_buf[0..head_len]);
         if (body.len > 0) try w.interface.writeAll(body);
         try w.interface.flush();
 
@@ -401,48 +442,12 @@ fn doS3Request(
         while (true) {
             const n = r.interface.readSliceShort(&chunk) catch break;
             if (n == 0) break;
-            if (resp_buf.items.len + n > config.MAX_SNAPSHOT_BYTES + 8192) {
-                return StorageError.ResponseTooLarge;
-            }
+            if (resp_buf.items.len + n > config.MAX_SNAPSHOT_BYTES + 8192) return StorageError.ResponseTooLarge;
             try resp_buf.appendSlice(allocator, chunk[0..n]);
         }
     }
 
-    const raw = resp_buf.items;
-    const sep = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return StorageError.HttpError;
-    const head = raw[0..sep];
-    const resp_body = try allocator.dupe(u8, raw[sep + 4 ..]);
-
-    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
-    const status_line = head[0..line_end];
-    const sp1 = std.mem.indexOfScalar(u8, status_line, ' ') orelse return StorageError.HttpError;
-    const after_sp1 = status_line[sp1 + 1 ..];
-    const sp2 = std.mem.indexOfScalar(u8, after_sp1, ' ') orelse after_sp1.len;
-    const status = std.fmt.parseInt(u16, after_sp1[0..sp2], 10) catch return StorageError.HttpError;
-
-    var out: S3Response = .{
-        .status = status,
-        .etag = undefined,
-        .etag_len = 0,
-        .body = resp_body,
-    };
-
-    var hpos: usize = if (line_end < head.len) line_end + 2 else head.len;
-    while (hpos < head.len) {
-        const next_rel = std.mem.indexOf(u8, head[hpos..], "\r\n");
-        const line = if (next_rel) |rel| head[hpos .. hpos + rel] else head[hpos..];
-        hpos += if (next_rel) |rel| rel + 2 else head.len - hpos;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "etag")) {
-            const len = @min(value.len, MAX_ETAG_LEN);
-            @memcpy(out.etag[0..len], value[0..len]);
-            out.etag_len = @intCast(len);
-        }
-    }
-
-    return out;
+    return parseS3Response(allocator, resp_buf.items);
 }
 
 pub fn checkPeerOwner(json: []const u8, self_node_id: []const u8) ?PeerOwner {

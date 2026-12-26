@@ -417,8 +417,22 @@ pub const Server = struct {
         if (app_i == 0) self.cfg.entry_path = stored_entry;
 
         // Rolling reload: hibernate idle eggs immediately, mark busy eggs for reload on drain.
+        const reloading = self.triggerAppReload(app_i, egg_table.nowMs());
+
+        self.deploys_total += 1;
+        log.emit(self.cfg.node_id, "app_deploy", app_name, "-", "\"reloading\":{d}", .{reloading});
+
+        var body_buf: [512]u8 = undefined;
+        const body = std.fmt.bufPrint(
+            &body_buf,
+            "{{\"ok\":true,\"app\":\"{s}\",\"entry\":\"{s}\",\"reloading\":{d}}}",
+            .{ app_name, stored_entry, reloading },
+        ) catch "{\"ok\":true}";
+        self.sendJson(conn, 200, "OK", body);
+    }
+
+    fn triggerAppReload(self: *Server, app_i: u8, now_ms: i64) u16 {
         var reloading: u16 = 0;
-        const now_ms = egg_table.nowMs();
         for (0..config.MAX_EGGS) |i| {
             const egg_idx: u16 = @intCast(i);
             if (self.eggs.app_idx[egg_idx] != app_i) continue;
@@ -441,17 +455,7 @@ pub const Server = struct {
                 .free, .hibernating => {},
             }
         }
-
-        self.deploys_total += 1;
-        log.emit(self.cfg.node_id, "app_deploy", app_name, "-", "\"reloading\":{d}", .{reloading});
-
-        var body_buf: [512]u8 = undefined;
-        const body = std.fmt.bufPrint(
-            &body_buf,
-            "{{\"ok\":true,\"app\":\"{s}\",\"entry\":\"{s}\",\"reloading\":{d}}}",
-            .{ app_name, stored_entry, reloading },
-        ) catch "{\"ok\":true}";
-        self.sendJson(conn, 200, "OK", body);
+        return reloading;
     }
 
     fn handleList(self: *Server, conn: *Conn) void {
@@ -1447,7 +1451,21 @@ pub const Server = struct {
             self.scheduleHatchProbe();
         }
 
-        // 1. Check active eggs: idle hibernation, periodic WAL backup, alarms, grace timeout.
+        self.sweepActiveEggs(now_ms);
+        self.sweepDueAlarms(now_ms);
+
+        self.sweep_timer.run(
+            loop,
+            &self.sweep_comp,
+            config.SWEEP_INTERVAL_MS,
+            Server,
+            self,
+            onSweepTimer,
+        );
+        return .disarm;
+    }
+
+    fn sweepActiveEggs(self: *Server, now_ms: i64) void {
         for (0..config.MAX_EGGS) |i| {
             const egg_idx: u16 = @intCast(i);
             switch (self.eggs.states[egg_idx]) {
@@ -1478,8 +1496,9 @@ pub const Server = struct {
                 },
             }
         }
+    }
 
-        // 2. Fire due durable alarms (waking cold eggs if needed).
+    fn sweepDueAlarms(self: *Server, now_ms: i64) void {
         const wall_now = alarm_mod.nowWallMs();
         var alarm_app: u8 = 0;
         var alarm_id_buf: [config.MAX_EGG_ID_LEN]u8 = undefined;
@@ -1493,9 +1512,7 @@ pub const Server = struct {
                         self.eggs.last_active_ms[egg_idx] = now_ms;
                         _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/alarm");
                     },
-                    .hatching => {
-                        self.pending_alarm[egg_idx] = true;
-                    },
+                    .hatching => self.pending_alarm[egg_idx] = true,
                     .hibernating, .free => {},
                 }
             } else if (self.eggs.allocateSlot(alarm_app, alarm_id, self.cfg.base_egg_port, now_ms)) |egg_idx| {
@@ -1512,16 +1529,6 @@ pub const Server = struct {
                 }
             }
         }
-
-        self.sweep_timer.run(
-            loop,
-            &self.sweep_comp,
-            config.SWEEP_INTERVAL_MS,
-            Server,
-            self,
-            onSweepTimer,
-        );
-        return .disarm;
     }
 
     fn backupEgg(self: *Server, egg_idx: u16) void {
