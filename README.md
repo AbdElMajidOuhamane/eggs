@@ -175,4 +175,4 @@ Docs follow the [Diátaxis framework](https://diataxis.fr/) and are grouped by w
 
 ## License
 
-Free for **self-hosting only** (unmodified official binaries). Reverse engineering, decompilation, disassembly, modification, redistribution, and offering `eggs` as a managed/hosted service to third parties are prohibited without prior written permission. See [LICENSE](LICENSE) for full terms.
+`eggs` is open-source software licensed under the [Mozilla Public License 2.0](LICENSE) (MPL-2.0).

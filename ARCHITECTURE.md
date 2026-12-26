@@ -232,7 +232,7 @@ Other methods/paths fall through to `mod.fetch(req, ctx)`. The bootstrapper wrap
 ```text
 eggs/
 ├── ARCHITECTURE.md           # This document
-├── LICENSE                   # Self-hosting binary license
+├── LICENSE                   # Mozilla Public License 2.0 (MPL-2.0)
 ├── Makefile                  # build, install, fmt, test, ci, fuzz, cov, doctor
 ├── README.md                 # Overview, benchmarks & quickstart
 ├── build.zig                 # Zig 0.17.1 build (eggs, fuzz, tests, -Dio_uring, -Dstrip)
