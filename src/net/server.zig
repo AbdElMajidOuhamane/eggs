@@ -83,7 +83,9 @@ pub const Server = struct {
     pending_alarm: [config.MAX_EGGS]bool = @splat(false),
     conn_pool: pool_mod.StaticSlotPool(config.MAX_CONNS) = .{},
     conn_states: [config.MAX_CONNS]ConnState = @splat(.free),
+    conn_last_io_ms: [config.MAX_CONNS]i64 = @splat(0),
     conns: [config.MAX_CONNS]Conn = undefined,
+    generated_node_id: [13]u8 = undefined,
 
     // Fixed storage for dynamically deployed app names & entry paths (zero leaks).
     deployed_names: [config.MAX_APPS][config.MAX_APP_NAME_LEN]u8 = undefined,
@@ -105,6 +107,13 @@ pub const Server = struct {
         self.allocator = allocator;
         self.io = io;
         self.cfg = cfg;
+        if (cfg.s3Enabled() and !cfg.node_id_explicit) {
+            var rnd: [4]u8 = undefined;
+            io.random(&rnd);
+            const hex = std.fmt.bytesToHex(rnd, .lower);
+            _ = std.fmt.bufPrint(&self.generated_node_id, "node-{s}", .{&hex}) catch unreachable;
+            self.cfg.node_id = &self.generated_node_id;
+        }
         self.stop_flag = stop_flag;
         self.requests_total = 0;
         self.peer_forwards_total = 0;
@@ -193,6 +202,7 @@ pub const Server = struct {
         conn.sent_any_resp = false;
         conn.is_direct_response = false;
         conn.keep_alive_count = 0;
+        self.conn_last_io_ms[idx] = egg_table.nowMs();
         self.conn_states[idx] = .reading_client;
 
         conn.client_tcp.read(
@@ -232,6 +242,7 @@ pub const Server = struct {
         }
 
         conn.read_len += n;
+        self.conn_last_io_ms[conn.idx] = egg_table.nowMs();
         switch (http.parseRequest(conn.read_buf[0..conn.read_len])) {
             .incomplete => {
                 if (conn.read_len >= conn.read_buf.len) {
@@ -283,10 +294,29 @@ pub const Server = struct {
         return diff == 0;
     }
 
+    fn isMutatingControlRoute(route: http.Route) bool {
+        return switch (route) {
+            .deploy, .hibernate, .alarm_set, .alarm_cancel => true,
+            else => false,
+        };
+    }
+
     fn dispatchRequest(self: *Server, conn: *Conn) void {
-        if (routeRequiresAuth(conn.parsed.route) and !self.isAuthorized(conn.parsed)) {
-            self.sendErrorResponse(conn, 401, "Unauthorized", "unauthorized");
-            return;
+        if (routeRequiresAuth(conn.parsed.route)) {
+            if (!self.isAuthorized(conn.parsed)) {
+                self.sendErrorResponse(conn, 401, "Unauthorized", "unauthorized");
+                return;
+            }
+            if (self.cfg.admin_token == null and isMutatingControlRoute(conn.parsed.route)) {
+                if (!config.isLoopbackHost(self.cfg.host)) {
+                    self.sendErrorResponse(conn, 403, "Forbidden", "admin token required on non-loopback host");
+                    return;
+                }
+                if (conn.parsed.has_origin or conn.parsed.cross_site_fetch) {
+                    self.sendErrorResponse(conn, 403, "Forbidden", "cross-origin control request blocked");
+                    return;
+                }
+            }
         }
         switch (conn.parsed.route) {
             .health => self.sendJson(conn, 200, "OK", "{\"ok\":true}"),
@@ -441,7 +471,7 @@ pub const Server = struct {
                     reloading += 1;
                     if (self.eggs.in_flight[egg_idx] == 0) {
                         self.eggs.beginHibernate(egg_idx, now_ms);
-                        if (!sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/hibernate")) {
+                        if (!sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/hibernate", self.eggs.getInternalToken(egg_idx))) {
                             self.eggs.killSlot(egg_idx, .TERM);
                         }
                     } else {
@@ -459,24 +489,21 @@ pub const Server = struct {
     }
 
     fn handleList(self: *Server, conn: *Conn) void {
-        var body_buf: [8192]u8 = undefined;
+        var body_buf: [32768]u8 = undefined;
         var pos: usize = 0;
         const prefix = "{\"eggs\":[";
+        const suffix = "]}";
         @memcpy(body_buf[pos .. pos + prefix.len], prefix);
         pos += prefix.len;
 
         var first = true;
+        var entry_buf: [256]u8 = undefined;
         for (0..config.MAX_EGGS) |i| {
             const st = self.eggs.states[i];
             if (st == .free) continue;
-            if (!first) {
-                body_buf[pos] = ',';
-                pos += 1;
-            }
-            first = false;
             const app_name = self.cfg.apps[self.eggs.app_idx[i]].name;
             const entry = std.fmt.bufPrint(
-                body_buf[pos..],
+                &entry_buf,
                 "{{\"app\":\"{s}\",\"id\":\"{s}\",\"state\":\"{s}\",\"port\":{d},\"pid\":{d},\"epoch\":{d},\"in_flight\":{d}}}",
                 .{
                     app_name,
@@ -487,15 +514,20 @@ pub const Server = struct {
                     self.eggs.epochs[i],
                     self.eggs.in_flight[i],
                 },
-            ) catch break;
+            ) catch continue;
+            const comma_len: usize = if (first) 0 else 1;
+            if (pos + comma_len + entry.len + suffix.len > body_buf.len) break;
+            if (!first) {
+                body_buf[pos] = ',';
+                pos += 1;
+            }
+            first = false;
+            @memcpy(body_buf[pos .. pos + entry.len], entry);
             pos += entry.len;
         }
 
-        const suffix = "]}";
-        if (pos + suffix.len <= body_buf.len) {
-            @memcpy(body_buf[pos .. pos + suffix.len], suffix);
-            pos += suffix.len;
-        }
+        @memcpy(body_buf[pos .. pos + suffix.len], suffix);
+        pos += suffix.len;
         self.sendJson(conn, 200, "OK", body_buf[0..pos]);
     }
 
@@ -518,7 +550,7 @@ pub const Server = struct {
                 }
                 const now_ms = egg_table.nowMs();
                 self.eggs.beginHibernate(idx, now_ms);
-                if (!sendInternalPost(self.io, self.eggs.ports[idx], "/__eggs/hibernate")) {
+                if (!sendInternalPost(self.io, self.eggs.ports[idx], "/__eggs/hibernate", self.eggs.getInternalToken(idx))) {
                     self.eggs.killSlot(idx, .TERM);
                 }
                 var body_buf: [256]u8 = undefined;
@@ -544,7 +576,7 @@ pub const Server = struct {
             return;
         };
         const in_ms = parseInMs(query) orelse 0;
-        const fire_at = alarm_mod.nowWallMs() + in_ms;
+        const fire_at = alarm_mod.nowWallMs() +| in_ms;
 
         self.alarms.set(app_i, id, fire_at) catch {
             self.sendErrorResponse(conn, 503, "Service Unavailable", "alarm table full");
@@ -1260,7 +1292,7 @@ pub const Server = struct {
                 self.eggs.last_active_ms[egg_idx] = now_ms;
                 if (self.eggs.reload_pending[egg_idx] and self.eggs.in_flight[egg_idx] == 0) {
                     self.eggs.beginHibernate(egg_idx, now_ms);
-                    if (!sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/hibernate")) {
+                    if (!sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/hibernate", self.eggs.getInternalToken(egg_idx))) {
                         self.eggs.killSlot(egg_idx, .TERM);
                     }
                 }
@@ -1287,6 +1319,7 @@ pub const Server = struct {
         conn.upstream_eof = false;
         conn.sent_any_resp = false;
         conn.is_direct_response = false;
+        self.conn_last_io_ms[conn.idx] = egg_table.nowMs();
         self.conn_states[conn.idx] = .reading_client;
         conn.client_tcp.read(
             &self.loop,
@@ -1393,13 +1426,13 @@ pub const Server = struct {
         for (0..config.MAX_EGGS) |i| {
             const egg_idx: u16 = @intCast(i);
             if (self.eggs.states[egg_idx] != .hatching) continue;
-            if (probeLoopbackPort(self.io, self.eggs.ports[egg_idx])) {
+            if (probeEggHealth(self.io, self.eggs.ports[egg_idx], self.eggs.getInternalToken(egg_idx))) {
                 self.eggs.markWarm(egg_idx, now_ms);
                 self.wakeWaitingConns(egg_idx, true);
                 if (self.pending_alarm[egg_idx]) {
                     self.pending_alarm[egg_idx] = false;
                     alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
-                    _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/alarm");
+                    _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/alarm", self.eggs.getInternalToken(egg_idx));
                 }
             } else if (now_ms - self.eggs.hatch_started_ms[egg_idx] > config.HATCH_TIMEOUT_MS) {
                 self.pending_alarm[egg_idx] = false;
@@ -1453,6 +1486,7 @@ pub const Server = struct {
 
         self.sweepActiveEggs(now_ms);
         self.sweepDueAlarms(now_ms);
+        self.sweepStalledConns(now_ms);
 
         self.sweep_timer.run(
             loop,
@@ -1463,6 +1497,48 @@ pub const Server = struct {
             onSweepTimer,
         );
         return .disarm;
+    }
+
+    fn sweepStalledConns(self: *Server, now_ms: i64) void {
+        for (0..config.MAX_CONNS) |i| {
+            const st = self.conn_states[i];
+            const limit_ms: i64 = switch (st) {
+                .reading_client => if (self.conns[i].keep_alive_count > 0 and self.conns[i].read_len == 0)
+                    config.KEEP_ALIVE_IDLE_TIMEOUT_MS
+                else
+                    config.HEADER_READ_TIMEOUT_MS,
+                .waiting_hatch, .connecting_upstream, .writing_upstream, .streaming_req_body, .writing_req_body, .reading_upstream, .writing_client => config.BODY_IO_TIMEOUT_MS,
+                .free, .tunneling, .closing => continue,
+            };
+            if (now_ms - self.conn_last_io_ms[i] < limit_ms) continue;
+            if (self.conns[i].client_open) {
+                _ = std.c.shutdown(self.conns[i].client_tcp.fd, std.c.SHUT.RDWR);
+            }
+            if (self.conns[i].upstream_open) {
+                _ = std.c.shutdown(self.conns[i].upstream_tcp.fd, std.c.SHUT.RDWR);
+            }
+            self.conn_last_io_ms[i] = now_ms;
+        }
+    }
+
+    fn renewEggLeaseIfNeeded(self: *Server, egg_idx: u16, now_ms: i64) void {
+        if (!self.cfg.s3Enabled()) return;
+        if (now_ms - self.eggs.last_lease_renew_ms[egg_idx] < config.LEASE_RENEW_MS) return;
+        self.eggs.last_lease_renew_ms[egg_idx] = now_ms;
+        const app_name = self.cfg.apps[self.eggs.app_idx[egg_idx]].name;
+        storage.renewRemoteLease(
+            self.io,
+            self.allocator,
+            self.cfg,
+            app_name,
+            self.eggs.getId(egg_idx),
+            self.eggs.pids[egg_idx],
+            self.eggs.epochs[egg_idx],
+            &self.eggs.etags[egg_idx],
+            &self.eggs.etag_lens[egg_idx],
+            now_ms,
+            alarm_mod.nowWallMs(),
+        );
     }
 
     fn sweepActiveEggs(self: *Server, now_ms: i64) void {
@@ -1479,14 +1555,17 @@ pub const Server = struct {
                             now_ms - self.eggs.last_active_ms[egg_idx] >= self.cfg.idle_timeout_ms))
                     {
                         self.eggs.beginHibernate(egg_idx, now_ms);
-                        if (!sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/hibernate")) {
+                        if (!sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/hibernate", self.eggs.getInternalToken(egg_idx))) {
                             self.eggs.killSlot(egg_idx, .TERM);
                         }
-                    } else if (self.cfg.s3Enabled() and self.cfg.backup_interval_ms > 0 and
-                        now_ms - self.eggs.last_backup_ms[egg_idx] >= self.cfg.backup_interval_ms)
-                    {
-                        self.eggs.last_backup_ms[egg_idx] = now_ms;
-                        self.backupEgg(egg_idx);
+                    } else {
+                        self.renewEggLeaseIfNeeded(egg_idx, now_ms);
+                        if (self.cfg.s3Enabled() and self.cfg.backup_interval_ms > 0 and
+                            now_ms - self.eggs.last_backup_ms[egg_idx] >= self.cfg.backup_interval_ms)
+                        {
+                            self.eggs.last_backup_ms[egg_idx] = now_ms;
+                            self.backupEgg(egg_idx);
+                        }
                     }
                 },
                 .hibernating => {
@@ -1510,7 +1589,7 @@ pub const Server = struct {
                     .warm => {
                         alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
                         self.eggs.last_active_ms[egg_idx] = now_ms;
-                        _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/alarm");
+                        _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/alarm", self.eggs.getInternalToken(egg_idx));
                     },
                     .hatching => self.pending_alarm[egg_idx] = true,
                     .hibernating, .free => {},
@@ -1537,7 +1616,7 @@ pub const Server = struct {
         const egg_id = self.eggs.getId(egg_idx);
         const egg_dir = self.eggs.getEggDir(egg_idx);
 
-        _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/checkpoint");
+        _ = sendInternalPost(self.io, self.eggs.ports[egg_idx], "/__eggs/checkpoint", self.eggs.getInternalToken(egg_idx));
         var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
         const db_path = std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir}) catch return;
         storage.pushSnapshot(self.io, self.allocator, self.cfg, app_name, egg_id, db_path) catch |err| {
@@ -1577,29 +1656,56 @@ fn parseQueryParam(query: []const u8, key: []const u8) ?[]const u8 {
 fn parseInMs(query: []const u8) ?i64 {
     const val = parseQueryParam(query, "in_ms") orelse return null;
     const v = std.fmt.parseInt(i64, val, 10) catch return null;
-    return @max(0, v);
+    return @min(config.MAX_ALARM_DELAY_MS, @max(0, v));
 }
 
-fn probeLoopbackPort(io: std.Io, port: u16) bool {
-    const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return false;
-    const stream = addr.connect(io, .{ .mode = .stream }) catch return false;
-    stream.close(io);
-    return true;
-}
-
-fn sendInternalPost(io: std.Io, port: u16, path: []const u8) bool {
+fn probeEggHealth(io: std.Io, port: u16, expected_token: []const u8) bool {
     const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return false;
     const stream = addr.connect(io, .{ .mode = .stream }) catch return false;
     defer stream.close(io);
+    storage.setSocketTimeouts(stream.socket.handle, config.INTERNAL_IO_TIMEOUT_SEC);
 
     var req_buf: [256]u8 = undefined;
     const req = std.fmt.bufPrint(
         &req_buf,
-        "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-        .{path},
+        "GET /__eggs/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Eggs-Internal-Token: {s}\r\nConnection: close\r\n\r\n",
+        .{expected_token},
+    ) catch return false;
+    var wbuf: [256]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    w.interface.writeAll(req) catch return false;
+    w.interface.flush() catch return false;
+
+    var rbuf: [256]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    var resp: [256]u8 = undefined;
+    var total: usize = 0;
+    while (total < resp.len) {
+        const n = r.interface.readSliceShort(resp[total..]) catch break;
+        if (n == 0) break;
+        total += n;
+    }
+    const slice = resp[0..total];
+    if (!std.mem.startsWith(u8, slice, "HTTP/1.1 200")) return false;
+    var expect_buf: [64]u8 = undefined;
+    const expect_body = std.fmt.bufPrint(&expect_buf, "ok:{s}", .{expected_token}) catch return false;
+    return std.mem.indexOf(u8, slice, expect_body) != null;
+}
+
+fn sendInternalPost(io: std.Io, port: u16, path: []const u8, token: []const u8) bool {
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return false;
+    const stream = addr.connect(io, .{ .mode = .stream }) catch return false;
+    defer stream.close(io);
+    storage.setSocketTimeouts(stream.socket.handle, config.INTERNAL_IO_TIMEOUT_SEC);
+
+    var req_buf: [320]u8 = undefined;
+    const req = std.fmt.bufPrint(
+        &req_buf,
+        "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Eggs-Internal-Token: {s}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        .{ path, token },
     ) catch return false;
 
-    var wbuf: [256]u8 = undefined;
+    var wbuf: [320]u8 = undefined;
     var w = stream.writer(io, &wbuf);
     w.interface.writeAll(req) catch return false;
     w.interface.flush() catch return false;

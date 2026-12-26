@@ -117,7 +117,7 @@ fn fuzzLeaseJson(rand: std.Random, buf: *[512]u8) !void {
     _ = s3.parseLeaseJsonStr(json, "state");
 
     const self_id = if (rand.boolean()) "node-1" else "node-2";
-    const p = s3.checkPeerOwner(json, self_id);
+    const p = s3.checkPeerOwner(json, self_id, 1000);
     if (p) |peer| {
         const state = s3.parseLeaseJsonStr(json, "state") orelse return error.MissingState;
         const node = s3.parseLeaseJsonStr(json, "node") orelse return error.MissingNode;

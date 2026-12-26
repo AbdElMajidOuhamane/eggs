@@ -40,6 +40,8 @@ pub const ParsedRequest = struct {
     keep_alive: bool,
     is_websocket: bool,
     forwarded: bool,
+    has_origin: bool = false,
+    cross_site_fetch: bool = false,
     auth_bearer: ?[]const u8,
     egg_id_header: ?[]const u8,
     egg_app_header: ?[]const u8,
@@ -63,20 +65,53 @@ pub fn isValidAppName(name: []const u8) bool {
 
 const HeaderState = struct {
     content_length: usize = 0,
+    seen_content_length: bool = false,
     keep_alive: bool,
     is_websocket: bool = false,
     forwarded: bool = false,
+    has_origin: bool = false,
+    cross_site_fetch: bool = false,
     auth_bearer: ?[]const u8 = null,
     egg_id_header: ?[]const u8 = null,
     egg_app_header: ?[]const u8 = null,
 };
 
+fn isValidHeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        const ok = switch (c) {
+            '0'...'9', 'a'...'z', 'A'...'Z', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn isValidHeaderValue(val: []const u8) bool {
+    for (val) |c| {
+        if (c == '\t') continue;
+        if (c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
+fn isInternalPath(path: []const u8) bool {
+    return std.mem.eql(u8, path, "/__eggs") or
+        std.mem.startsWith(u8, path, "/__eggs/") or
+        std.mem.startsWith(u8, path, "/__eggs?");
+}
+
 fn parseHeaderLine(line: []const u8, st: *HeaderState) bool {
     const colon = std.mem.indexOfScalar(u8, line, ':') orelse return false;
-    const name = std.mem.trim(u8, line[0..colon], " \t");
+    const name = line[0..colon];
+    if (!isValidHeaderName(name)) return false;
     const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+    if (!isValidHeaderValue(value)) return false;
 
     if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+        if (st.seen_content_length) return false;
+        st.seen_content_length = true;
         st.content_length = std.fmt.parseInt(usize, value, 10) catch return false;
     } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
         if (std.ascii.eqlIgnoreCase(value, "close")) {
@@ -88,6 +123,10 @@ fn parseHeaderLine(line: []const u8, st: *HeaderState) bool {
         if (std.ascii.eqlIgnoreCase(value, "websocket")) st.is_websocket = true;
     } else if (std.ascii.eqlIgnoreCase(name, "x-eggs-forwarded")) {
         if (std.mem.eql(u8, value, "1")) st.forwarded = true;
+    } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
+        if (value.len > 0) st.has_origin = true;
+    } else if (std.ascii.eqlIgnoreCase(name, "sec-fetch-site")) {
+        if (std.ascii.eqlIgnoreCase(value, "cross-site")) st.cross_site_fetch = true;
     } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
         if (value.len > "Bearer ".len and std.ascii.eqlIgnoreCase(value[0.."Bearer ".len], "Bearer ")) {
             st.auth_bearer = std.mem.trim(u8, value["Bearer ".len..], " \t");
@@ -97,7 +136,7 @@ fn parseHeaderLine(line: []const u8, st: *HeaderState) bool {
     } else if (std.ascii.eqlIgnoreCase(name, "x-egg-app")) {
         st.egg_app_header = value;
     } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-        if (std.ascii.eqlIgnoreCase(value, "chunked")) return false;
+        return false;
     }
     return true;
 }
@@ -151,6 +190,8 @@ pub fn parseRequest(buf: []const u8) ParseResult {
         .keep_alive = st.keep_alive,
         .is_websocket = st.is_websocket,
         .forwarded = st.forwarded,
+        .has_origin = st.has_origin,
+        .cross_site_fetch = st.cross_site_fetch,
         .auth_bearer = st.auth_bearer,
         .egg_id_header = st.egg_id_header,
         .egg_app_header = st.egg_app_header,
@@ -233,6 +274,7 @@ fn matchRoute(
 
         const rest_start = after_id_start + id.len;
         const forward_path = if (rest_start < target.len) target[rest_start..] else "/";
+        if (isInternalPath(forward_path)) return .not_found;
         return .{ .egg = .{
             .app_name = app_name,
             .id = id,
@@ -249,6 +291,7 @@ fn matchRoute(
 
         const rest_start = egg_prefix.len + id.len;
         const forward_path = if (rest_start < target.len) target[rest_start..] else "/";
+        if (isInternalPath(forward_path)) return .not_found;
         return .{ .egg = .{
             .app_name = "default",
             .id = id,
@@ -258,6 +301,7 @@ fn matchRoute(
 
     if (egg_id_header) |id| {
         if (isValidEggId(id)) {
+            if (isInternalPath(target)) return .not_found;
             const app_name = egg_app_header orelse "default";
             if (!isValidAppName(app_name)) return .not_found;
             return .{ .egg = .{
@@ -296,18 +340,20 @@ fn appendForwardHeaders(
     pos: *usize,
     raw_headers: []const u8,
     is_websocket: bool,
-) error{BufferTooSmall}!bool {
+    strip_egg_id: bool,
+) error{BufferTooSmall}!void {
     var hpos: usize = 0;
-    var has_egg_header = false;
     while (hpos < raw_headers.len) {
         const next_rel = std.mem.indexOf(u8, raw_headers[hpos..], "\r\n");
         const line = if (next_rel) |rel| raw_headers[hpos .. hpos + rel] else raw_headers[hpos..];
         hpos += if (next_rel) |rel| rel + 2 else raw_headers.len - hpos;
 
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const name = line[0..colon];
         if (!is_websocket and std.ascii.eqlIgnoreCase(name, "connection")) continue;
-        if (std.ascii.eqlIgnoreCase(name, "x-egg-id")) has_egg_header = true;
+        if (std.ascii.eqlIgnoreCase(name, "x-eggs-forwarded")) continue;
+        if (std.ascii.eqlIgnoreCase(name, "x-eggs-internal-token")) continue;
+        if (strip_egg_id and std.ascii.eqlIgnoreCase(name, "x-egg-id")) continue;
 
         if (pos.* + line.len + 2 > out.len) return error.BufferTooSmall;
         @memcpy(out[pos.* .. pos.* + line.len], line);
@@ -316,7 +362,6 @@ fn appendForwardHeaders(
         out[pos.* + 1] = '\n';
         pos.* += 2;
     }
-    return has_egg_header;
 }
 
 fn buildRewriteRequest(
@@ -328,23 +373,22 @@ fn buildRewriteRequest(
     add_forwarded_hdr: bool,
 ) error{BufferTooSmall}!usize {
     var pos: usize = 0;
+    const slash_prefix: []const u8 = if (new_target.len > 0 and new_target[0] == '?') "/" else "";
     const head_line = std.fmt.bufPrint(
         out[pos..],
-        "{s} {s} HTTP/1.1\r\n",
-        .{ req.method, new_target },
+        "{s} {s}{s} HTTP/1.1\r\n",
+        .{ req.method, slash_prefix, new_target },
     ) catch return error.BufferTooSmall;
     pos += head_line.len;
 
     const head = raw_buf[0 .. req.header_end - 4];
     const line_end = std.mem.indexOf(u8, head, "\r\n") orelse unreachable;
-    const has_egg_header = try appendForwardHeaders(out, &pos, head[line_end + 2 ..], req.is_websocket);
+    try appendForwardHeaders(out, &pos, head[line_end + 2 ..], req.is_websocket, egg_id != null);
 
     if (egg_id) |id| {
-        if (!has_egg_header) {
-            const hdr = std.fmt.bufPrint(out[pos..], "X-Egg-Id: {s}\r\n", .{id}) catch
-                return error.BufferTooSmall;
-            pos += hdr.len;
-        }
+        const hdr = std.fmt.bufPrint(out[pos..], "X-Egg-Id: {s}\r\n", .{id}) catch
+            return error.BufferTooSmall;
+        pos += hdr.len;
     }
 
     if (add_forwarded_hdr) {

@@ -9,6 +9,7 @@ const ui = @import("core/ui.zig");
 const http = @import("net/http.zig");
 const alarm_mod = @import("lifecycle/alarm.zig");
 const egg_table = @import("lifecycle/egg_table.zig");
+const s3 = @import("storage/s3.zig");
 
 test "zero-alloc hot paths: http, pool, alarm, ui" {
     var ca: CountingAllocator = .{ .base = std.testing.allocator };
@@ -199,4 +200,51 @@ test "negative-space boundaries: http limits, invalid ids, pool and alarm satura
     try std.testing.expectError(error.UnknownFlag, config.parseArgs(&.{ "eggs", "--not-a-flag" }));
     try std.testing.expectError(error.InvalidValue, config.parseArgs(&.{ "eggs", "--idle-ms", "-1" }));
     try std.testing.expectError(error.InvalidValue, config.parseArgs(&.{ "eggs", "--port", "notanumber" }));
+}
+
+test "security regressions: internal route blocking, strict HTTP framing, header sanitization, and lease TTL" {
+    // 1. /__eggs/* must be blocked across /eggs/, /apps/, and X-Egg-Id routes
+    const int_p1 = switch (http.parseRequest("POST /eggs/alpha/__eggs/hibernate HTTP/1.1\r\nHost: localhost\r\n\r\n")) {
+        .ok => |r| r,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(int_p1.route == .not_found);
+
+    const int_p2 = switch (http.parseRequest("POST /apps/chat/eggs/alpha/__eggs/alarm HTTP/1.1\r\nHost: localhost\r\n\r\n")) {
+        .ok => |r| r,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(int_p2.route == .not_found);
+
+    const int_p3 = switch (http.parseRequest("POST /__eggs/checkpoint HTTP/1.1\r\nHost: localhost\r\nX-Egg-Id: alpha\r\n\r\n")) {
+        .ok => |r| r,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(int_p3.route == .not_found);
+
+    // 2. Strict HTTP framing: reject duplicate Content-Length, any Transfer-Encoding, whitespace before :, and CTL bytes
+    try std.testing.expect(http.parseRequest("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n") == .invalid);
+    try std.testing.expect(http.parseRequest("POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n") == .invalid);
+    try std.testing.expect(http.parseRequest("GET / HTTP/1.1\r\nHost : localhost\r\n\r\n") == .invalid);
+    try std.testing.expect(http.parseRequest("GET / HTTP/1.1\r\nX-Test: bad\x01val\r\n\r\n") == .invalid);
+
+    // 3. Query without trailing slash forwards /?x=1, overwrites X-Egg-Id, and strips X-Eggs-Forwarded / X-Eggs-Internal-Token
+    const raw_q = "GET /eggs/alpha?x=1 HTTP/1.1\r\nHost: localhost\r\nX-Egg-Id: spoof\r\nX-Eggs-Forwarded: 1\r\nX-Eggs-Internal-Token: leak\r\n\r\n";
+    const parsed_q = switch (http.parseRequest(raw_q)) {
+        .ok => |r| r,
+        else => return error.TestUnexpectedResult,
+    };
+    var out_buf: [512]u8 = undefined;
+    const out_len = try http.buildForwardRequest(&out_buf, parsed_q, raw_q);
+    const forwarded = out_buf[0..out_len];
+    try std.testing.expect(std.mem.startsWith(u8, forwarded, "GET /?x=1 HTTP/1.1\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, forwarded, "X-Egg-Id: spoof") == null);
+    try std.testing.expect(std.mem.indexOf(u8, forwarded, "X-Egg-Id: alpha\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, forwarded, "X-Eggs-Forwarded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, forwarded, "X-Eggs-Internal-Token") == null);
+
+    // 4. S3 lease TTL expiry
+    const active_lease = "{\"epoch\":1,\"node\":\"node-a\",\"addr\":\"10.0.0.2:8787\",\"expires_ms\":2000,\"state\":\"active\"}";
+    try std.testing.expect(s3.checkPeerOwner(active_lease, "node-b", 1500) != null);
+    try std.testing.expect(s3.checkPeerOwner(active_lease, "node-b", 2000) == null);
 }

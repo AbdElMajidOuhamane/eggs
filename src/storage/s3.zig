@@ -86,13 +86,10 @@ pub fn acquireRemoteLease(
     egg_id: []const u8,
     owner_pid: i32,
     now_ms: i64,
+    wall_now_ms: i64,
 ) !RemoteLeaseResult {
     var key_buf: [256]u8 = undefined;
-    const obj_path = try std.fmt.bufPrint(
-        &key_buf,
-        "/{s}/eggs/{s}/{s}/lease.json",
-        .{ cfg.s3_bucket.?, app_name, egg_id },
-    );
+    const obj_path = try std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/lease.json", .{ cfg.s3_bucket.?, app_name, egg_id });
 
     const get_res = try doS3Request(io, allocator, cfg, "GET", obj_path, "", null, null);
     defer allocator.free(get_res.body);
@@ -102,7 +99,7 @@ pub fn acquireRemoteLease(
     var prev_etag: ?[]const u8 = null;
 
     if (get_res.status == 200) {
-        if (checkPeerOwner(get_res.body, cfg.node_id)) |peer| {
+        if (checkPeerOwner(get_res.body, cfg.node_id, wall_now_ms)) |peer| {
             return .{ .owned_by_peer = peer };
         }
         prev_epoch = parseLeaseJsonEpoch(get_res.body);
@@ -115,32 +112,22 @@ pub fn acquireRemoteLease(
     }
 
     const next_epoch = prev_epoch + 1;
-
     var payload_buf: [384]u8 = undefined;
-    const payload = try formatLeasePayload(&payload_buf, cfg, next_epoch, owner_pid, now_ms);
-
+    const payload = try formatLeasePayload(&payload_buf, cfg, next_epoch, owner_pid, now_ms, wall_now_ms);
     const if_none_match: ?[]const u8 = if (prev_etag == null) "*" else null;
     const put_res = try doS3Request(io, allocator, cfg, "PUT", obj_path, payload, prev_etag, if_none_match);
     defer allocator.free(put_res.body);
 
     if (put_res.status == 412 or put_res.status == 409) {
-        if (resolveLeaseConflict(io, allocator, cfg, obj_path)) |peer| {
+        if (resolveLeaseConflict(io, allocator, cfg, obj_path, wall_now_ms)) |peer| {
             return .{ .owned_by_peer = peer };
         }
         return StorageError.LeaseConflict;
     }
-    if (put_res.status < 200 or put_res.status >= 300) {
-        return StorageError.HttpError;
-    }
+    if (put_res.status < 200 or put_res.status >= 300) return StorageError.HttpError;
 
-    var out: RemoteLease = .{
-        .epoch = next_epoch,
-        .etag = undefined,
-        .etag_len = put_res.etag_len,
-    };
-    if (put_res.etag_len > 0) {
-        @memcpy(out.etag[0..put_res.etag_len], put_res.etag[0..put_res.etag_len]);
-    }
+    var out: RemoteLease = .{ .epoch = next_epoch, .etag = undefined, .etag_len = put_res.etag_len };
+    if (put_res.etag_len > 0) @memcpy(out.etag[0..put_res.etag_len], put_res.etag[0..put_res.etag_len]);
     return .{ .acquired = out };
 }
 
@@ -150,13 +137,15 @@ fn formatLeasePayload(
     epoch: u64,
     owner_pid: i32,
     now_ms: i64,
+    wall_now_ms: i64,
 ) ![]const u8 {
     var adv_buf: [128]u8 = undefined;
     const adv_addr = cfg.formatAdvertiseAddr(&adv_buf);
+    const expires_ms = wall_now_ms +| config.LEASE_TTL_MS;
     return std.fmt.bufPrint(
         out,
-        "{{\"epoch\":{d},\"node\":\"{s}\",\"addr\":\"{s}\",\"pid\":{d},\"acquired_ms\":{d},\"state\":\"active\"}}",
-        .{ epoch, cfg.node_id, adv_addr, owner_pid, now_ms },
+        "{{\"epoch\":{d},\"node\":\"{s}\",\"addr\":\"{s}\",\"pid\":{d},\"acquired_ms\":{d},\"expires_ms\":{d},\"state\":\"active\"}}",
+        .{ epoch, cfg.node_id, adv_addr, owner_pid, now_ms, expires_ms },
     );
 }
 
@@ -165,13 +154,40 @@ fn resolveLeaseConflict(
     allocator: std.mem.Allocator,
     cfg: config.Config,
     obj_path: []const u8,
+    wall_now_ms: i64,
 ) ?PeerOwner {
     const reget = doS3Request(io, allocator, cfg, "GET", obj_path, "", null, null) catch return null;
     defer allocator.free(reget.body);
     if (reget.status == 200) {
-        return checkPeerOwner(reget.body, cfg.node_id);
+        return checkPeerOwner(reget.body, cfg.node_id, wall_now_ms);
     }
     return null;
+}
+
+pub fn renewRemoteLease(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    app_name: []const u8,
+    egg_id: []const u8,
+    owner_pid: i32,
+    epoch: u64,
+    etag_buf: *[MAX_ETAG_LEN]u8,
+    etag_len: *u8,
+    now_ms: i64,
+    wall_now_ms: i64,
+) void {
+    var key_buf: [256]u8 = undefined;
+    const obj_path = std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/lease.json", .{ cfg.s3_bucket.?, app_name, egg_id }) catch return;
+    var payload_buf: [384]u8 = undefined;
+    const payload = formatLeasePayload(&payload_buf, cfg, epoch, owner_pid, now_ms, wall_now_ms) catch return;
+    const if_match: ?[]const u8 = if (etag_len.* > 0) etag_buf[0..etag_len.*] else null;
+    const res = doS3Request(io, allocator, cfg, "PUT", obj_path, payload, if_match, null) catch return;
+    defer allocator.free(res.body);
+    if (res.status >= 200 and res.status < 300 and res.etag_len > 0) {
+        @memcpy(etag_buf[0..res.etag_len], res.etag[0..res.etag_len]);
+        etag_len.* = res.etag_len;
+    }
 }
 
 pub fn releaseRemoteLease(
@@ -227,6 +243,9 @@ pub fn pullSnapshot(
 
     if (res.status == 404) return false;
     if (res.status < 200 or res.status >= 300) return StorageError.HttpError;
+    if (res.body.len < 100 or !std.mem.eql(u8, res.body[0..16], "SQLite format 3\x00")) {
+        return StorageError.HttpError;
+    }
 
     var tmp_buf: [config.MAX_PATH_BYTES]u8 = undefined;
     const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{local_db_path});
@@ -259,7 +278,12 @@ pub fn pushSnapshot(
 
     var rbuf: [4096]u8 = undefined;
     var r = f.reader(io, &rbuf);
-    const n = try r.interface.readSliceShort(bytes);
+    var total: usize = 0;
+    while (total < bytes.len) {
+        const n = try r.interface.readSliceShort(bytes[total..]);
+        if (n == 0) return StorageError.HttpError;
+        total += n;
+    }
 
     var key_buf: [256]u8 = undefined;
     const obj_path = try std.fmt.bufPrint(
@@ -268,7 +292,7 @@ pub fn pushSnapshot(
         .{ cfg.s3_bucket.?, app_name, egg_id },
     );
 
-    const res = try doS3Request(io, allocator, cfg, "PUT", obj_path, bytes[0..n], null, null);
+    const res = try doS3Request(io, allocator, cfg, "PUT", obj_path, bytes[0..total], null, null);
     defer allocator.free(res.body);
     if (res.status < 200 or res.status >= 300) return StorageError.HttpError;
 }
@@ -359,7 +383,7 @@ fn readS3Tls(
         .write_buffer = tls_wbuf,
         .entropy = &entropy,
         .realtime_now = now_ts,
-        .allow_truncation_attacks = true,
+        .allow_truncation_attacks = false,
     });
 
     try tls_client.writer.writeAll(req_head);
@@ -369,7 +393,7 @@ fn readS3Tls(
 
     var chunk: [4096]u8 = undefined;
     while (true) {
-        const n = tls_client.reader.readSliceShort(&chunk) catch break;
+        const n = try tls_client.reader.readSliceShort(&chunk);
         if (n == 0) break;
         if (resp_buf.items.len + n > config.MAX_SNAPSHOT_BYTES + 8192) return StorageError.ResponseTooLarge;
         try resp_buf.appendSlice(allocator, chunk[0..n]);
@@ -379,7 +403,7 @@ fn readS3Tls(
 fn parseS3Response(allocator: std.mem.Allocator, raw: []const u8) !S3Response {
     const sep = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return StorageError.HttpError;
     const head = raw[0..sep];
-    const resp_body = try allocator.dupe(u8, raw[sep + 4 ..]);
+    const raw_body = raw[sep + 4 ..];
 
     const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
     const status_line = head[0..line_end];
@@ -388,7 +412,8 @@ fn parseS3Response(allocator: std.mem.Allocator, raw: []const u8) !S3Response {
     const sp2 = std.mem.indexOfScalar(u8, after_sp1, ' ') orelse after_sp1.len;
     const status = std.fmt.parseInt(u16, after_sp1[0..sp2], 10) catch return StorageError.HttpError;
 
-    var out: S3Response = .{ .status = status, .etag = undefined, .etag_len = 0, .body = resp_body };
+    var out: S3Response = .{ .status = status, .etag = undefined, .etag_len = 0, .body = &.{} };
+    var expected_cl: ?usize = null;
     var hpos: usize = if (line_end < head.len) line_end + 2 else head.len;
     while (hpos < head.len) {
         const next_rel = std.mem.indexOf(u8, head[hpos..], "\r\n");
@@ -401,9 +426,23 @@ fn parseS3Response(allocator: std.mem.Allocator, raw: []const u8) !S3Response {
             const len = @min(value.len, MAX_ETAG_LEN);
             @memcpy(out.etag[0..len], value[0..len]);
             out.etag_len = @intCast(len);
+        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            expected_cl = std.fmt.parseInt(usize, value, 10) catch return StorageError.HttpError;
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            return StorageError.HttpError;
         }
     }
+    if (expected_cl) |cl| {
+        if (raw_body.len != cl) return StorageError.HttpError;
+    }
+    out.body = try allocator.dupe(u8, raw_body);
     return out;
+}
+
+pub fn setSocketTimeouts(fd: std.posix.socket_t, sec: u32) void {
+    const tv: std.c.timeval = .{ .sec = @intCast(sec), .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
 }
 
 fn doS3Request(
@@ -420,6 +459,7 @@ fn doS3Request(
     const addr = try std.Io.net.IpAddress.resolve(io, ep.host, ep.port);
     const stream = try addr.connect(io, .{ .mode = .stream });
     defer stream.close(io);
+    setSocketTimeouts(stream.socket.handle, config.S3_IO_TIMEOUT_SEC);
 
     var req_head_buf: [2048]u8 = undefined;
     const head_len = try buildS3RequestHead(&req_head_buf, cfg, ep, method, path, body, if_match, if_none_match);
@@ -440,7 +480,7 @@ fn doS3Request(
         var r = stream.reader(io, &rbuf);
         var chunk: [4096]u8 = undefined;
         while (true) {
-            const n = r.interface.readSliceShort(&chunk) catch break;
+            const n = try r.interface.readSliceShort(&chunk);
             if (n == 0) break;
             if (resp_buf.items.len + n > config.MAX_SNAPSHOT_BYTES + 8192) return StorageError.ResponseTooLarge;
             try resp_buf.appendSlice(allocator, chunk[0..n]);
@@ -450,13 +490,27 @@ fn doS3Request(
     return parseS3Response(allocator, resp_buf.items);
 }
 
-pub fn checkPeerOwner(json: []const u8, self_node_id: []const u8) ?PeerOwner {
+pub fn checkPeerOwner(json: []const u8, self_node_id: []const u8, wall_now_ms: i64) ?PeerOwner {
     const state = parseLeaseJsonStr(json, "state") orelse return null;
     if (!std.mem.eql(u8, state, "active")) return null;
+    const expires_ms = parseLeaseJsonInt(json, "expires_ms");
+    if (expires_ms > 0 and wall_now_ms >= expires_ms) return null;
     const node = parseLeaseJsonStr(json, "node") orelse return null;
     if (std.mem.eql(u8, node, self_node_id)) return null;
     const addr = parseLeaseJsonStr(json, "addr") orelse return null;
     return parseHostPort(addr);
+}
+
+fn parseLeaseJsonInt(json: []const u8, field: []const u8) i64 {
+    var key_buf: [64]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "\"{s}\":", .{field}) catch return 0;
+    const idx = std.mem.indexOf(u8, json, key) orelse return 0;
+    var pos = idx + key.len;
+    while (pos < json.len and (json[pos] == ' ' or json[pos] == '\t')) : (pos += 1) {}
+    const start = pos;
+    while (pos < json.len and json[pos] >= '0' and json[pos] <= '9') : (pos += 1) {}
+    if (pos == start) return 0;
+    return std.fmt.parseInt(i64, json[start..pos], 10) catch 0;
 }
 
 pub fn parseHostPort(addr: []const u8) ?PeerOwner {
@@ -600,9 +654,10 @@ test "parseEndpoint http and https, and checkPeerOwner" {
     try std.testing.expectEqualStrings("r2.example.com", ep2.host);
     try std.testing.expectEqual(@as(u16, 443), ep2.port);
 
-    const json = "{\"epoch\":3,\"node\":\"node-1\",\"addr\":\"127.0.0.1:18787\",\"state\":\"active\"}";
-    try std.testing.expectEqual(@as(?PeerOwner, null), checkPeerOwner(json, "node-1"));
-    const peer = checkPeerOwner(json, "node-2") orelse return error.ExpectedPeer;
+    const json = "{\"epoch\":3,\"node\":\"node-1\",\"addr\":\"127.0.0.1:18787\",\"expires_ms\":5000,\"state\":\"active\"}";
+    try std.testing.expectEqual(@as(?PeerOwner, null), checkPeerOwner(json, "node-1", 1000));
+    const peer = checkPeerOwner(json, "node-2", 1000) orelse return error.ExpectedPeer;
     try std.testing.expectEqualStrings("127.0.0.1", peer.hostSlice());
     try std.testing.expectEqual(@as(u16, 18787), peer.port);
+    try std.testing.expectEqual(@as(?PeerOwner, null), checkPeerOwner(json, "node-2", 5000));
 }

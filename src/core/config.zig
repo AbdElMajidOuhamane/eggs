@@ -22,6 +22,14 @@ pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_ENV_VAL_BYTES: usize = 1024;
 pub const MAX_ADMIN_TOKEN_LEN: usize = 256;
 pub const MAX_KEEP_ALIVE_REQS: u16 = 128;
+pub const HEADER_READ_TIMEOUT_MS: i64 = 10_000;
+pub const BODY_IO_TIMEOUT_MS: i64 = 30_000;
+pub const KEEP_ALIVE_IDLE_TIMEOUT_MS: i64 = 15_000;
+pub const S3_IO_TIMEOUT_SEC: u32 = 10;
+pub const INTERNAL_IO_TIMEOUT_SEC: u32 = 2;
+pub const LEASE_TTL_MS: i64 = 60_000;
+pub const LEASE_RENEW_MS: i64 = 20_000;
+pub const MAX_ALARM_DELAY_MS: i64 = 365 * 24 * 3600 * 1000;
 
 comptime {
     assert(MAX_EGGS > 0 and MAX_EGGS % 64 == 0 and MAX_EGGS < std.math.maxInt(u16));
@@ -39,6 +47,10 @@ comptime {
     assert(HATCH_PROBE_INTERVAL_MS > 0 and HATCH_PROBE_INTERVAL_MS <= SWEEP_INTERVAL_MS);
     assert(MAX_ADMIN_TOKEN_LEN > 0 and MAX_ADMIN_TOKEN_LEN <= 1024);
     assert(MAX_KEEP_ALIVE_REQS > 0);
+    assert(HEADER_READ_TIMEOUT_MS > 0 and BODY_IO_TIMEOUT_MS > 0 and KEEP_ALIVE_IDLE_TIMEOUT_MS > 0);
+    assert(S3_IO_TIMEOUT_SEC > 0 and INTERNAL_IO_TIMEOUT_SEC > 0);
+    assert(LEASE_TTL_MS > LEASE_RENEW_MS and LEASE_RENEW_MS > 0);
+    assert(MAX_ALARM_DELAY_MS > 0);
 }
 
 pub const LogFormat = enum { auto, pretty, json };
@@ -59,12 +71,15 @@ pub const Config = struct {
     idle_timeout_ms: i64 = 30_000,
     backup_interval_ms: i64 = 0,
     max_heap: []const u8 = "32MB",
+    worker_heap: ?[]const u8 = null,
     max_stack: []const u8 = "1MB",
     cpu_budget_ms: u32 = 500,
+    wall_timeout_ms: u32 = 0,
     max_log_bytes: []const u8 = "1MB",
     max_connections: u16 = 64,
     enable_sandbox: bool = (builtin.os.tag == .linux),
     extra_allow_net: ?[]const u8 = null,
+    deny_net: ?[]const u8 = null,
     deny_private_net: bool = false,
     show_help: bool = false,
 
@@ -79,6 +94,7 @@ pub const Config = struct {
     s3_secret_key: ?[]const u8 = null,
     s3_insecure_tls: bool = false,
     node_id: []const u8 = "node-1",
+    node_id_explicit: bool = false,
     advertise_addr: ?[]const u8 = null,
     admin_token: ?[]const u8 = null,
     log_format: LogFormat = .auto,
@@ -125,6 +141,12 @@ pub const ParseError = error{
     DuplicateApp,
 };
 
+pub fn isLoopbackHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "127.0.0.1") or
+        std.mem.eql(u8, host, "localhost") or
+        std.mem.eql(u8, host, "::1");
+}
+
 pub fn isValidName(name: []const u8, max_len: usize) bool {
     if (name.len == 0 or name.len > max_len) return false;
     for (name) |ch| {
@@ -167,6 +189,7 @@ fn parseStorageOrClusterFlag(
     } else if (matchValueFlag(arg, args, i, "--node-id")) |val| {
         if (!isValidName(val, 64)) return ParseError.InvalidValue;
         cfg.node_id = val;
+        cfg.node_id_explicit = true;
     } else if (matchValueFlag(arg, args, i, "--advertise-addr")) |val| {
         if (val.len == 0) return ParseError.InvalidValue;
         cfg.advertise_addr = val;
@@ -190,11 +213,17 @@ fn parseLimitOrNetFlag(
     if (matchValueFlag(arg, args, i, "--max-heap")) |val| {
         if (val.len == 0) return ParseError.InvalidValue;
         cfg.max_heap = val;
+    } else if (matchValueFlag(arg, args, i, "--worker-heap")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.worker_heap = val;
     } else if (matchValueFlag(arg, args, i, "--max-stack")) |val| {
         if (val.len == 0) return ParseError.InvalidValue;
         cfg.max_stack = val;
     } else if (matchValueFlag(arg, args, i, "--cpu-budget")) |val| {
         cfg.cpu_budget_ms = std.fmt.parseInt(u32, val, 10) catch return ParseError.InvalidValue;
+    } else if (matchValueFlag(arg, args, i, "--wall-timeout")) |val| {
+        cfg.wall_timeout_ms = std.fmt.parseInt(u32, val, 10) catch return ParseError.InvalidValue;
+        if (cfg.wall_timeout_ms > 3_600_000) return ParseError.InvalidValue;
     } else if (matchValueFlag(arg, args, i, "--max-log-bytes")) |val| {
         if (val.len == 0) return ParseError.InvalidValue;
         cfg.max_log_bytes = val;
@@ -204,6 +233,9 @@ fn parseLimitOrNetFlag(
     } else if (matchValueFlag(arg, args, i, "--allow-net")) |val| {
         if (val.len == 0) return ParseError.InvalidValue;
         cfg.extra_allow_net = val;
+    } else if (matchValueFlag(arg, args, i, "--deny-net")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.deny_net = val;
     } else {
         return false;
     }
@@ -351,4 +383,22 @@ test "parseArgs backup, advertise-addr, and deploy" {
     var too_long_buf: [MAX_ADMIN_TOKEN_LEN + 1]u8 = @splat('x');
     const bad_tok = [_][]const u8{ "eggs", "--admin-token", &too_long_buf };
     try std.testing.expectError(ParseError.InvalidValue, parseArgs(&bad_tok));
+}
+
+test "parseArgs ff 0.6.0 worker-heap, wall-timeout, and deny-net" {
+    const args = [_][]const u8{
+        "eggs",
+        "--worker-heap",
+        "16MB",
+        "--wall-timeout=5000",
+        "--deny-net",
+        "169.254.169.254",
+    };
+    const cfg = try parseArgs(&args);
+    try std.testing.expectEqualStrings("16MB", cfg.worker_heap.?);
+    try std.testing.expectEqual(@as(u32, 5000), cfg.wall_timeout_ms);
+    try std.testing.expectEqualStrings("169.254.169.254", cfg.deny_net.?);
+
+    const bad_wall = [_][]const u8{ "eggs", "--wall-timeout", "3600001" };
+    try std.testing.expectError(ParseError.InvalidValue, parseArgs(&bad_wall));
 }

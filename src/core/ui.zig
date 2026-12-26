@@ -247,13 +247,16 @@ pub fn printUsage(color: bool) void {
             "  --idle-ms <ms>            Idle hibernation timeout in ms (default: 30000)\n" ++
             "  --backup-ms <ms>          Periodic S3 WAL backup interval (default: 0 = hibernate-only)\n" ++
             "  --max-heap <size>         Per-egg QuickJS heap cap (default: 32MB)\n" ++
+            "  --worker-heap <size>      Per-egg worker QuickJS heap cap (default: ff default)\n" ++
             "  --max-stack <size>        Per-egg JS stack cap (default: 1MB)\n" ++
             "  --cpu-budget <ms>         Per-egg sync CPU budget in ms (default: 500)\n" ++
+            "  --wall-timeout <ms>       Per-egg request wall-clock timeout in ms (default: 0 = off)\n" ++
             "  --max-log-bytes <size>    Per-egg console.* byte cap (default: 1MB)\n" ++
             "  --max-connections <n>     Per-egg HTTP connection cap (default: 64)\n\n" ++
             "{s}Security & Isolation:{s}\n" ++
             "  --admin-token <secret>    Require Authorization: Bearer <secret> on /_eggs/*\n" ++
             "  --allow-net <scopes>      Extra outbound --allow-net scopes for eggs\n" ++
+            "  --deny-net <hosts>        Pass --deny-net=<hosts> to egg processes\n" ++
             "  --deny-private-net        Pass --deny-private-net to egg processes\n" ++
             "  --no-sandbox              Disable Linux --simple-sandbox\n\n" ++
             "{s}Cluster, Storage & Logging:{s}\n" ++

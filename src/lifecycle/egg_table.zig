@@ -48,6 +48,7 @@ pub const EggTable = struct {
     hatch_started_ms: [config.MAX_EGGS]i64 = @splat(0),
     hibernate_started_ms: [config.MAX_EGGS]i64 = @splat(0),
     last_backup_ms: [config.MAX_EGGS]i64 = @splat(0),
+    last_lease_renew_ms: [config.MAX_EGGS]i64 = @splat(0),
     reload_pending: [config.MAX_EGGS]bool = @splat(false),
     epochs: [config.MAX_EGGS]u64 = @splat(0),
 
@@ -58,6 +59,7 @@ pub const EggTable = struct {
     egg_dir_lens: [config.MAX_EGGS]u16 = @splat(0),
     etags: [config.MAX_EGGS][storage.MAX_ETAG_LEN]u8 = undefined,
     etag_lens: [config.MAX_EGGS]u8 = @splat(0),
+    internal_tokens: [config.MAX_EGGS][32]u8 = undefined,
 
     pool: pool_mod.StaticSlotPool(config.MAX_EGGS) = .{},
 
@@ -111,6 +113,11 @@ pub const EggTable = struct {
         const len = self.etag_lens[idx];
         assert(len <= storage.MAX_ETAG_LEN);
         return self.etags[idx][0..len];
+    }
+
+    pub fn getInternalToken(self: *const EggTable, idx: u16) []const u8 {
+        assert(idx < config.MAX_EGGS);
+        return &self.internal_tokens[idx];
     }
 
     pub fn checkInvariants(self: *const EggTable) void {
@@ -223,9 +230,18 @@ pub const EggTable = struct {
         var boot_abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
         const boot_abs = resolvePath(io, cfg.boot_js_path, &boot_abs_buf);
 
-        const pid = try spawnChildProcess(io, cfg, allocator, egg_id, port, egg_dir_abs, db_abs, entry_abs, boot_abs);
+        var tok_raw: [16]u8 = undefined;
+        io.random(&tok_raw);
+        self.internal_tokens[idx] = std.fmt.bytesToHex(tok_raw, .lower);
+
+        const pid = try spawnChildProcess(io, cfg, allocator, egg_id, port, egg_dir_abs, db_abs, entry_abs, boot_abs, &self.internal_tokens[idx]);
         self.pids[idx] = pid;
+        errdefer {
+            _ = std.c.kill(pid, std.posix.SIG.KILL);
+            self.pids[idx] = 0;
+        }
         self.spawns_total += 1;
+        self.last_lease_renew_ms[idx] = now_ms;
 
         const acquired = try lease.acquireLease(io, paths.egg_dir, pid, now_ms);
         if (!cfg.s3Enabled()) self.epochs[idx] = acquired.epoch;
@@ -245,7 +261,7 @@ pub const EggTable = struct {
         db_path: []const u8,
         now_ms: i64,
     ) !?storage.PeerOwner {
-        const lease_res = try storage.acquireRemoteLease(io, allocator, cfg, app_name, egg_id, std.c.getpid(), now_ms);
+        const lease_res = try storage.acquireRemoteLease(io, allocator, cfg, app_name, egg_id, std.c.getpid(), now_ms, alarm_mod.nowWallMs());
         switch (lease_res) {
             .owned_by_peer => |peer| return peer,
             .acquired => |rlease| {
@@ -269,6 +285,7 @@ pub const EggTable = struct {
         db_abs: []const u8,
         entry_abs: []const u8,
         egg_dir_abs: []const u8,
+        internal_token: []const u8,
     ) !std.process.Environ.Map {
         var env_map = std.process.Environ.Map.init(allocator);
         errdefer env_map.deinit();
@@ -283,6 +300,7 @@ pub const EggTable = struct {
         try env_map.put("EGG_DB", db_abs);
         try env_map.put("EGG_ENTRY", entry_abs);
         try env_map.put("EGG_DIR", egg_dir_abs);
+        try env_map.put("EGG_INTERNAL_TOKEN", internal_token);
         try env_map.put("FF_WATCH_PARENT", parent_pid_str);
         if (std.c.getenv("PATH")) |path_c| {
             try env_map.put("PATH", std.mem.span(path_c));
@@ -297,6 +315,36 @@ pub const EggTable = struct {
         return std.fmt.bufPrint(buf, "--allow-net=127.0.0.1:{d}", .{port});
     }
 
+    fn appendOptionalFfFlags(
+        cfg: config.Config,
+        argv_buf: *[20][]const u8,
+        argc: *usize,
+        worker_heap_buf: *[64]u8,
+        wall_timeout_buf: *[64]u8,
+        deny_net_buf: *[512]u8,
+    ) !void {
+        if (cfg.worker_heap) |wh| {
+            argv_buf[argc.*] = try std.fmt.bufPrint(worker_heap_buf, "--worker-heap={s}", .{wh});
+            argc.* += 1;
+        }
+        if (cfg.wall_timeout_ms > 0) {
+            argv_buf[argc.*] = try std.fmt.bufPrint(wall_timeout_buf, "--wall-timeout={d}", .{cfg.wall_timeout_ms});
+            argc.* += 1;
+        }
+        if (cfg.deny_net) |dn| {
+            argv_buf[argc.*] = try std.fmt.bufPrint(deny_net_buf, "--deny-net={s}", .{dn});
+            argc.* += 1;
+        }
+        if (cfg.deny_private_net) {
+            argv_buf[argc.*] = "--deny-private-net";
+            argc.* += 1;
+        }
+        if (cfg.enable_sandbox and builtin.os.tag == .linux) {
+            argv_buf[argc.*] = "--simple-sandbox";
+            argc.* += 1;
+        }
+    }
+
     fn spawnChildProcess(
         io: std.Io,
         cfg: config.Config,
@@ -307,6 +355,7 @@ pub const EggTable = struct {
         db_abs: []const u8,
         entry_abs: []const u8,
         boot_abs: []const u8,
+        internal_token: []const u8,
     ) !std.posix.pid_t {
         const entry_dir = std.fs.path.dirname(entry_abs) orelse ".";
         const boot_dir = std.fs.path.dirname(boot_abs) orelse ".";
@@ -319,19 +368,22 @@ pub const EggTable = struct {
         const allow_net = try formatAllowNet(&allow_net_buf, port, cfg.extra_allow_net);
 
         var max_heap_buf: [64]u8 = undefined;
+        var worker_heap_buf: [64]u8 = undefined;
         var max_stack_buf: [64]u8 = undefined;
         var cpu_budget_buf: [64]u8 = undefined;
+        var wall_timeout_buf: [64]u8 = undefined;
         var max_log_buf: [64]u8 = undefined;
         var max_conn_buf: [64]u8 = undefined;
+        var deny_net_buf: [512]u8 = undefined;
 
-        var argv_buf: [16][]const u8 = undefined;
+        var argv_buf: [20][]const u8 = undefined;
         var argc: usize = 0;
         const fixed_args = [_][]const u8{
             cfg.ff_bin,
             allow_read,
             allow_write,
             allow_net,
-            "--allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR",
+            "--allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR,EGG_INTERNAL_TOKEN",
             try std.fmt.bufPrint(&max_heap_buf, "--max-heap={s}", .{cfg.max_heap}),
             try std.fmt.bufPrint(&max_stack_buf, "--max-stack={s}", .{cfg.max_stack}),
             try std.fmt.bufPrint(&cpu_budget_buf, "--cpu-budget={d}", .{cfg.cpu_budget_ms}),
@@ -342,18 +394,12 @@ pub const EggTable = struct {
             argv_buf[argc] = a;
             argc += 1;
         }
-        if (cfg.deny_private_net) {
-            argv_buf[argc] = "--deny-private-net";
-            argc += 1;
-        }
-        if (cfg.enable_sandbox and builtin.os.tag == .linux) {
-            argv_buf[argc] = "--simple-sandbox";
-            argc += 1;
-        }
+        try appendOptionalFfFlags(cfg, &argv_buf, &argc, &worker_heap_buf, &wall_timeout_buf, &deny_net_buf);
         argv_buf[argc] = boot_abs;
         argc += 1;
+        assert(argc <= argv_buf.len);
 
-        var env_map = try buildChildEnv(allocator, egg_id, port, db_abs, entry_abs, egg_dir_abs);
+        var env_map = try buildChildEnv(allocator, egg_id, port, db_abs, entry_abs, egg_dir_abs, internal_token);
         defer env_map.deinit();
 
         const child = try std.process.spawn(io, .{

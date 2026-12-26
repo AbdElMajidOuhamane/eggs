@@ -7,9 +7,10 @@ const eggPort = Number(process.env.EGG_PORT);
 const eggDbPath = process.env.EGG_DB;
 const eggEntry = process.env.EGG_ENTRY;
 const eggDir = process.env.EGG_DIR;
+const internalToken = process.env.EGG_INTERNAL_TOKEN;
 
-if (!eggId || !eggPort || !eggDbPath || !eggEntry || !eggDir) {
-  console.error("egg_boot: missing EGG_ID, EGG_PORT, EGG_DB, EGG_ENTRY, or EGG_DIR");
+if (!eggId || !eggPort || !eggDbPath || !eggEntry || !eggDir || !internalToken) {
+  console.error("egg_boot: missing EGG_ID, EGG_PORT, EGG_DB, EGG_ENTRY, EGG_DIR, or EGG_INTERNAL_TOKEN");
   process.exit(1);
 }
 
@@ -52,12 +53,22 @@ if (mod.websocket) {
   serveOpts.websocket = typeof mod.websocket === "function" ? mod.websocket(ctx) : mod.websocket;
 }
 
+function isInternalAuthorized(headers) {
+  if (!headers) return false;
+  const tok = typeof headers.get === "function"
+    ? headers.get("x-eggs-internal-token")
+    : (headers["x-eggs-internal-token"] ?? headers["X-Eggs-Internal-Token"]);
+  return tok === internalToken;
+}
+
 http.serve(serveOpts, async (url, method, body, headers) => {
   if (url === "/__eggs/health" && method === "GET") {
-    return new Response("ok", { status: 200 });
+    if (!isInternalAuthorized(headers)) return new Response("forbidden", { status: 403 });
+    return new Response(`ok:${internalToken}`, { status: 200 });
   }
 
   if (url === "/__eggs/checkpoint" && method === "POST") {
+    if (!isInternalAuthorized(headers)) return new Response("forbidden", { status: 403 });
     try {
       db.execNoArgs("PRAGMA wal_checkpoint(PASSIVE)");
       return new Response("checkpoint_ok", { status: 200 });
@@ -68,6 +79,7 @@ http.serve(serveOpts, async (url, method, body, headers) => {
   }
 
   if (url === "/__eggs/alarm" && method === "POST") {
+    if (!isInternalAuthorized(headers)) return new Response("forbidden", { status: 403 });
     try {
       if (typeof mod.onAlarm === "function") {
         await mod.onAlarm(ctx);
@@ -80,6 +92,7 @@ http.serve(serveOpts, async (url, method, body, headers) => {
   }
 
   if (url === "/__eggs/hibernate" && method === "POST") {
+    if (!isInternalAuthorized(headers)) return new Response("forbidden", { status: 403 });
     if (!hibernating) {
       hibernating = true;
       try {
