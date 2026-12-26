@@ -1,4 +1,4 @@
-//! TigerStyle fixed-capacity O(1) slot pool with bitset ownership assertions.
+//! Fixed-capacity O(1) slot pool with bitset ownership assertions.
 //! Zero dynamic allocation; all state lives in static `.bss` or caller-owned structs.
 
 const std = @import("std");
@@ -92,6 +92,28 @@ pub fn StaticSlotPool(comptime N: usize) type {
         pub fn activeCount(self: *const Self) u16 {
             assert(self.inited);
             return self.in_use_count;
+        }
+
+        pub fn checkInvariants(self: *const Self) void {
+            assert(self.inited);
+            assert(self.free_len + self.in_use_count == N);
+
+            var bits_set: usize = 0;
+            for (self.in_use) |w| {
+                bits_set += @popCount(w);
+            }
+            assert(bits_set == self.in_use_count);
+
+            var seen: [WORDS]u64 = @splat(0);
+            for (self.free[0..self.free_len]) |idx| {
+                assert(idx < N);
+                const word = idx >> 6;
+                const bit: u6 = @intCast(idx & 63);
+                const mask: u64 = @as(u64, 1) << bit;
+                assert((self.in_use[word] & mask) == 0);
+                assert((seen[word] & mask) == 0);
+                seen[word] |= mask;
+            }
         }
     };
 }

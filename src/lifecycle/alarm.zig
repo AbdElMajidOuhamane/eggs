@@ -1,4 +1,4 @@
-//! TigerStyle SoA durable wake-up alarm table and per-egg `alarm.txt` persistence.
+//! SoA durable wake-up alarm table and per-egg `alarm.txt` persistence.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -98,6 +98,20 @@ pub const AlarmTable = struct {
             }
         }
         return null;
+    }
+
+    pub fn checkInvariants(self: *const AlarmTable) void {
+        assert(self.active_count <= config.MAX_ALARMS);
+        var count: u16 = 0;
+        for (0..config.MAX_ALARMS) |i| {
+            if (self.active[i]) {
+                assert(self.id_lens[i] > 0 and self.id_lens[i] <= config.MAX_EGG_ID_LEN);
+                count += 1;
+            } else {
+                assert(self.id_lens[i] == 0);
+            }
+        }
+        assert(count == self.active_count);
     }
 };
 

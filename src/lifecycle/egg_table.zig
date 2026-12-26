@@ -113,6 +113,24 @@ pub const EggTable = struct {
         return self.etags[idx][0..len];
     }
 
+    pub fn checkInvariants(self: *const EggTable) void {
+        self.pool.checkInvariants();
+        for (0..config.MAX_EGGS) |i| {
+            const idx: u16 = @intCast(i);
+            const in_use = self.pool.isInUse(idx);
+            if (self.states[i] == .free) {
+                assert(!in_use);
+                assert(self.in_flight[i] == 0);
+                assert(self.pids[i] == 0);
+                assert(self.id_lens[i] == 0);
+            } else {
+                assert(in_use);
+                assert(self.id_lens[i] > 0 and self.id_lens[i] <= config.MAX_EGG_ID_LEN);
+                assert(self.app_idx[i] < config.MAX_APPS);
+            }
+        }
+    }
+
     pub fn findByKey(self: *const EggTable, app_i: u8, id: []const u8) ?u16 {
         if (!http.isValidEggId(id)) return null;
         for (0..config.MAX_EGGS) |i| {
@@ -191,97 +209,139 @@ pub const EggTable = struct {
         self.egg_dir_lens[idx] = @intCast(paths.egg_dir.len);
 
         if (cfg.s3Enabled()) {
-            const lease_res = try storage.acquireRemoteLease(
-                io,
-                allocator,
-                cfg,
-                app_spec.name,
-                egg_id,
-                std.c.getpid(),
-                now_ms,
-            );
-            switch (lease_res) {
-                .owned_by_peer => |peer| return .{ .owned_by_peer = peer },
-                .acquired => |rlease| {
-                    self.epochs[idx] = rlease.epoch;
-                    self.etag_lens[idx] = rlease.etag_len;
-                    if (rlease.etag_len > 0) {
-                        @memcpy(self.etags[idx][0..rlease.etag_len], rlease.etag[0..rlease.etag_len]);
-                    }
-                    if (try storage.pullSnapshot(io, allocator, cfg, app_spec.name, egg_id, paths.db_path)) {
-                        self.s3_pulls_total += 1;
-                    }
-                },
+            if (try self.syncRemoteOnHatch(idx, io, cfg, allocator, app_spec.name, egg_id, paths.db_path, now_ms)) |peer| {
+                return .{ .owned_by_peer = peer };
             }
         }
 
+        var egg_dir_abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+        const egg_dir_abs = resolvePath(io, paths.egg_dir, &egg_dir_abs_buf);
+        var db_abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+        const db_abs = try std.fmt.bufPrint(&db_abs_buf, "{s}/egg.db", .{egg_dir_abs});
         var entry_abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
         const entry_abs = resolvePath(io, app_spec.entry_path, &entry_abs_buf);
-        const entry_dir = std.fs.path.dirname(entry_abs) orelse ".";
-
         var boot_abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
         const boot_abs = resolvePath(io, cfg.boot_js_path, &boot_abs_buf);
+
+        const pid = try spawnChildProcess(io, cfg, allocator, egg_id, port, egg_dir_abs, db_abs, entry_abs, boot_abs);
+        self.pids[idx] = pid;
+        self.spawns_total += 1;
+
+        const acquired = try lease.acquireLease(io, paths.egg_dir, pid, now_ms);
+        if (!cfg.s3Enabled()) self.epochs[idx] = acquired.epoch;
+
+        log.emit(cfg.node_id, "egg_hatch", app_spec.name, egg_id, "\"port\":{d},\"pid\":{d},\"epoch\":{d}", .{ port, pid, self.epochs[idx] });
+        return .spawned;
+    }
+
+    fn syncRemoteOnHatch(
+        self: *EggTable,
+        idx: u16,
+        io: std.Io,
+        cfg: config.Config,
+        allocator: std.mem.Allocator,
+        app_name: []const u8,
+        egg_id: []const u8,
+        db_path: []const u8,
+        now_ms: i64,
+    ) !?storage.PeerOwner {
+        const lease_res = try storage.acquireRemoteLease(io, allocator, cfg, app_name, egg_id, std.c.getpid(), now_ms);
+        switch (lease_res) {
+            .owned_by_peer => |peer| return peer,
+            .acquired => |rlease| {
+                self.epochs[idx] = rlease.epoch;
+                self.etag_lens[idx] = rlease.etag_len;
+                if (rlease.etag_len > 0) {
+                    @memcpy(self.etags[idx][0..rlease.etag_len], rlease.etag[0..rlease.etag_len]);
+                }
+                if (try storage.pullSnapshot(io, allocator, cfg, app_name, egg_id, db_path)) {
+                    self.s3_pulls_total += 1;
+                }
+                return null;
+            },
+        }
+    }
+
+    fn buildChildEnv(
+        allocator: std.mem.Allocator,
+        egg_id: []const u8,
+        port: u16,
+        db_abs: []const u8,
+        entry_abs: []const u8,
+        egg_dir_abs: []const u8,
+    ) !std.process.Environ.Map {
+        var env_map = std.process.Environ.Map.init(allocator);
+        errdefer env_map.deinit();
+
+        var port_str_buf: [16]u8 = undefined;
+        const port_str = try std.fmt.bufPrint(&port_str_buf, "{d}", .{port});
+        var parent_pid_buf: [32]u8 = undefined;
+        const parent_pid_str = try std.fmt.bufPrint(&parent_pid_buf, "{d}", .{std.c.getpid()});
+
+        try env_map.put("EGG_ID", egg_id);
+        try env_map.put("EGG_PORT", port_str);
+        try env_map.put("EGG_DB", db_abs);
+        try env_map.put("EGG_ENTRY", entry_abs);
+        try env_map.put("EGG_DIR", egg_dir_abs);
+        try env_map.put("FF_WATCH_PARENT", parent_pid_str);
+        if (std.c.getenv("PATH")) |path_c| {
+            try env_map.put("PATH", std.mem.span(path_c));
+        }
+        return env_map;
+    }
+
+    fn formatAllowNet(buf: []u8, port: u16, extra_allow_net: ?[]const u8) ![]const u8 {
+        if (extra_allow_net) |extra| {
+            return std.fmt.bufPrint(buf, "--allow-net=127.0.0.1:{d},{s}", .{ port, extra });
+        }
+        return std.fmt.bufPrint(buf, "--allow-net=127.0.0.1:{d}", .{port});
+    }
+
+    fn spawnChildProcess(
+        io: std.Io,
+        cfg: config.Config,
+        allocator: std.mem.Allocator,
+        egg_id: []const u8,
+        port: u16,
+        egg_dir_abs: []const u8,
+        db_abs: []const u8,
+        entry_abs: []const u8,
+        boot_abs: []const u8,
+    ) !std.posix.pid_t {
+        const entry_dir = std.fs.path.dirname(entry_abs) orelse ".";
         const boot_dir = std.fs.path.dirname(boot_abs) orelse ".";
 
         var allow_read_buf: [config.MAX_PATH_BYTES * 3]u8 = undefined;
-        const allow_read = try std.fmt.bufPrint(
-            &allow_read_buf,
-            "--allow-read={s},{s},{s}",
-            .{ paths.egg_dir, entry_dir, boot_dir },
-        );
-
+        const allow_read = try std.fmt.bufPrint(&allow_read_buf, "--allow-read={s},{s},{s}", .{ egg_dir_abs, entry_dir, boot_dir });
         var allow_write_buf: [config.MAX_PATH_BYTES + 32]u8 = undefined;
-        const allow_write = try std.fmt.bufPrint(
-            &allow_write_buf,
-            "--allow-write={s}",
-            .{paths.egg_dir},
-        );
-
+        const allow_write = try std.fmt.bufPrint(&allow_write_buf, "--allow-write={s}", .{egg_dir_abs});
         var allow_net_buf: [512]u8 = undefined;
-        const allow_net = if (cfg.extra_allow_net) |extra|
-            try std.fmt.bufPrint(&allow_net_buf, "--allow-net=127.0.0.1:{d},{s}", .{ port, extra })
-        else
-            try std.fmt.bufPrint(&allow_net_buf, "--allow-net=127.0.0.1:{d}", .{port});
+        const allow_net = try formatAllowNet(&allow_net_buf, port, cfg.extra_allow_net);
 
         var max_heap_buf: [64]u8 = undefined;
-        const max_heap = try std.fmt.bufPrint(&max_heap_buf, "--max-heap={s}", .{cfg.max_heap});
-
         var max_stack_buf: [64]u8 = undefined;
-        const max_stack = try std.fmt.bufPrint(&max_stack_buf, "--max-stack={s}", .{cfg.max_stack});
-
         var cpu_budget_buf: [64]u8 = undefined;
-        const cpu_budget = try std.fmt.bufPrint(&cpu_budget_buf, "--cpu-budget={d}", .{cfg.cpu_budget_ms});
-
         var max_log_buf: [64]u8 = undefined;
-        const max_log = try std.fmt.bufPrint(&max_log_buf, "--max-log-bytes={s}", .{cfg.max_log_bytes});
-
         var max_conn_buf: [64]u8 = undefined;
-        const max_conn = try std.fmt.bufPrint(&max_conn_buf, "--max-connections={d}", .{cfg.max_connections});
 
         var argv_buf: [16][]const u8 = undefined;
         var argc: usize = 0;
-        argv_buf[argc] = cfg.ff_bin;
-        argc += 1;
-        argv_buf[argc] = boot_abs;
-        argc += 1;
-        argv_buf[argc] = allow_read;
-        argc += 1;
-        argv_buf[argc] = allow_write;
-        argc += 1;
-        argv_buf[argc] = allow_net;
-        argc += 1;
-        argv_buf[argc] = "--allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR";
-        argc += 1;
-        argv_buf[argc] = max_heap;
-        argc += 1;
-        argv_buf[argc] = max_stack;
-        argc += 1;
-        argv_buf[argc] = cpu_budget;
-        argc += 1;
-        argv_buf[argc] = max_log;
-        argc += 1;
-        argv_buf[argc] = max_conn;
-        argc += 1;
+        const fixed_args = [_][]const u8{
+            cfg.ff_bin,
+            allow_read,
+            allow_write,
+            allow_net,
+            "--allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR",
+            try std.fmt.bufPrint(&max_heap_buf, "--max-heap={s}", .{cfg.max_heap}),
+            try std.fmt.bufPrint(&max_stack_buf, "--max-stack={s}", .{cfg.max_stack}),
+            try std.fmt.bufPrint(&cpu_budget_buf, "--cpu-budget={d}", .{cfg.cpu_budget_ms}),
+            try std.fmt.bufPrint(&max_log_buf, "--max-log-bytes={s}", .{cfg.max_log_bytes}),
+            try std.fmt.bufPrint(&max_conn_buf, "--max-connections={d}", .{cfg.max_connections}),
+        };
+        for (fixed_args) |a| {
+            argv_buf[argc] = a;
+            argc += 1;
+        }
         if (cfg.deny_private_net) {
             argv_buf[argc] = "--deny-private-net";
             argc += 1;
@@ -290,26 +350,11 @@ pub const EggTable = struct {
             argv_buf[argc] = "--simple-sandbox";
             argc += 1;
         }
+        argv_buf[argc] = boot_abs;
+        argc += 1;
 
-        var env_map = std.process.Environ.Map.init(allocator);
+        var env_map = try buildChildEnv(allocator, egg_id, port, db_abs, entry_abs, egg_dir_abs);
         defer env_map.deinit();
-
-        var port_str_buf: [16]u8 = undefined;
-        const port_str = try std.fmt.bufPrint(&port_str_buf, "{d}", .{port});
-
-        var parent_pid_buf: [32]u8 = undefined;
-        const parent_pid_str = try std.fmt.bufPrint(&parent_pid_buf, "{d}", .{std.c.getpid()});
-
-        try env_map.put("EGG_ID", egg_id);
-        try env_map.put("EGG_PORT", port_str);
-        try env_map.put("EGG_DB", paths.db_path);
-        try env_map.put("EGG_ENTRY", entry_abs);
-        try env_map.put("EGG_DIR", paths.egg_dir);
-        try env_map.put("FF_WATCH_PARENT", parent_pid_str);
-
-        if (std.c.getenv("PATH")) |path_c| {
-            try env_map.put("PATH", std.mem.span(path_c));
-        }
 
         const child = try std.process.spawn(io, .{
             .argv = argv_buf[0..argc],
@@ -318,18 +363,7 @@ pub const EggTable = struct {
             .stdout = .inherit,
             .stderr = .inherit,
         });
-
-        const pid = child.id.?;
-        self.pids[idx] = pid;
-        self.spawns_total += 1;
-
-        const acquired = try lease.acquireLease(io, paths.egg_dir, pid, now_ms);
-        if (!cfg.s3Enabled()) {
-            self.epochs[idx] = acquired.epoch;
-        }
-
-        log.emit(cfg.node_id, "egg_hatch", app_spec.name, egg_id, "\"port\":{d},\"pid\":{d},\"epoch\":{d}", .{ port, pid, self.epochs[idx] });
-        return .spawned;
+        return child.id.?;
     }
 
     pub fn markWarm(self: *EggTable, idx: u16, now_ms: i64) void {
