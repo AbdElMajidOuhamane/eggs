@@ -1,4 +1,4 @@
-//! Zero-allocation CLI UI/UX formatting (TigerStyle).
+//! Zero-allocation CLI UI/UX formatting.
 //! All formatters write into caller-supplied fixed stack buffers so both
 //! interactive TTY output and unit tests are deterministic and allocation-free.
 

@@ -143,6 +143,73 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
     return parseArgsDiag(args, &unused);
 }
 
+fn parseStorageOrClusterFlag(
+    cfg: *Config,
+    arg: []const u8,
+    args: []const []const u8,
+    i: *usize,
+) ParseError!bool {
+    if (std.mem.eql(u8, arg, "--s3-insecure-tls")) {
+        cfg.s3_insecure_tls = true;
+    } else if (matchValueFlag(arg, args, i, "--s3-endpoint")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.s3_endpoint = val;
+    } else if (matchValueFlag(arg, args, i, "--s3-bucket")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.s3_bucket = val;
+    } else if (matchValueFlag(arg, args, i, "--s3-region")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.s3_region = val;
+    } else if (matchValueFlag(arg, args, i, "--s3-access-key")) |val| {
+        cfg.s3_access_key = val;
+    } else if (matchValueFlag(arg, args, i, "--s3-secret-key")) |val| {
+        cfg.s3_secret_key = val;
+    } else if (matchValueFlag(arg, args, i, "--node-id")) |val| {
+        if (!isValidName(val, 64)) return ParseError.InvalidValue;
+        cfg.node_id = val;
+    } else if (matchValueFlag(arg, args, i, "--advertise-addr")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.advertise_addr = val;
+    } else if (matchValueFlag(arg, args, i, "--admin-token")) |val| {
+        if (val.len == 0 or val.len > MAX_ADMIN_TOKEN_LEN) return ParseError.InvalidValue;
+        cfg.admin_token = val;
+    } else if (matchValueFlag(arg, args, i, "--log-format")) |val| {
+        cfg.log_format = std.meta.stringToEnum(LogFormat, val) orelse return ParseError.InvalidValue;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+fn parseLimitOrNetFlag(
+    cfg: *Config,
+    arg: []const u8,
+    args: []const []const u8,
+    i: *usize,
+) ParseError!bool {
+    if (matchValueFlag(arg, args, i, "--max-heap")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.max_heap = val;
+    } else if (matchValueFlag(arg, args, i, "--max-stack")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.max_stack = val;
+    } else if (matchValueFlag(arg, args, i, "--cpu-budget")) |val| {
+        cfg.cpu_budget_ms = std.fmt.parseInt(u32, val, 10) catch return ParseError.InvalidValue;
+    } else if (matchValueFlag(arg, args, i, "--max-log-bytes")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.max_log_bytes = val;
+    } else if (matchValueFlag(arg, args, i, "--max-connections")) |val| {
+        cfg.max_connections = std.fmt.parseInt(u16, val, 10) catch return ParseError.InvalidValue;
+        if (cfg.max_connections == 0) return ParseError.InvalidValue;
+    } else if (matchValueFlag(arg, args, i, "--allow-net")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.extra_allow_net = val;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 pub fn parseArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseError!Config {
     var cfg: Config = .{};
     cfg.initDefaultApp();
@@ -159,8 +226,6 @@ pub fn parseArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseE
             cfg.enable_sandbox = false;
         } else if (std.mem.eql(u8, arg, "--deny-private-net")) {
             cfg.deny_private_net = true;
-        } else if (std.mem.eql(u8, arg, "--s3-insecure-tls")) {
-            cfg.s3_insecure_tls = true;
         } else if (matchValueFlag(arg, args, &i, "--host")) |val| {
             cfg.host = val;
         } else if (matchValueFlag(arg, args, &i, "--port")) |val| {
@@ -168,8 +233,7 @@ pub fn parseArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseE
             if (cfg.port == 0) return ParseError.InvalidValue;
         } else if (matchValueFlag(arg, args, &i, "--base-port")) |val| {
             cfg.base_egg_port = std.fmt.parseInt(u16, val, 10) catch return ParseError.InvalidValue;
-            if (cfg.base_egg_port == 0) return ParseError.InvalidValue;
-            if (@as(u32, cfg.base_egg_port) + MAX_EGGS > 65535) return ParseError.InvalidValue;
+            if (cfg.base_egg_port == 0 or @as(u32, cfg.base_egg_port) + MAX_EGGS > 65535) return ParseError.InvalidValue;
         } else if (matchValueFlag(arg, args, &i, "--data-dir")) |val| {
             if (val.len == 0) return ParseError.InvalidValue;
             cfg.data_dir = val;
@@ -198,50 +262,9 @@ pub fn parseArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseE
         } else if (matchValueFlag(arg, args, &i, "--backup-ms")) |val| {
             cfg.backup_interval_ms = std.fmt.parseInt(i64, val, 10) catch return ParseError.InvalidValue;
             if (cfg.backup_interval_ms < 0) return ParseError.InvalidValue;
-        } else if (matchValueFlag(arg, args, &i, "--max-heap")) |val| {
-            if (val.len == 0) return ParseError.InvalidValue;
-            cfg.max_heap = val;
-        } else if (matchValueFlag(arg, args, &i, "--max-stack")) |val| {
-            if (val.len == 0) return ParseError.InvalidValue;
-            cfg.max_stack = val;
-        } else if (matchValueFlag(arg, args, &i, "--cpu-budget")) |val| {
-            cfg.cpu_budget_ms = std.fmt.parseInt(u32, val, 10) catch return ParseError.InvalidValue;
-        } else if (matchValueFlag(arg, args, &i, "--max-log-bytes")) |val| {
-            if (val.len == 0) return ParseError.InvalidValue;
-            cfg.max_log_bytes = val;
-        } else if (matchValueFlag(arg, args, &i, "--max-connections")) |val| {
-            cfg.max_connections = std.fmt.parseInt(u16, val, 10) catch return ParseError.InvalidValue;
-            if (cfg.max_connections == 0) return ParseError.InvalidValue;
-        } else if (matchValueFlag(arg, args, &i, "--allow-net")) |val| {
-            if (val.len == 0) return ParseError.InvalidValue;
-            cfg.extra_allow_net = val;
-        } else if (matchValueFlag(arg, args, &i, "--s3-endpoint")) |val| {
-            if (val.len == 0) return ParseError.InvalidValue;
-            cfg.s3_endpoint = val;
-        } else if (matchValueFlag(arg, args, &i, "--s3-bucket")) |val| {
-            if (val.len == 0) return ParseError.InvalidValue;
-            cfg.s3_bucket = val;
-        } else if (matchValueFlag(arg, args, &i, "--s3-region")) |val| {
-            if (val.len == 0) return ParseError.InvalidValue;
-            cfg.s3_region = val;
-        } else if (matchValueFlag(arg, args, &i, "--s3-access-key")) |val| {
-            cfg.s3_access_key = val;
-        } else if (matchValueFlag(arg, args, &i, "--s3-secret-key")) |val| {
-            cfg.s3_secret_key = val;
-        } else if (matchValueFlag(arg, args, &i, "--node-id")) |val| {
-            if (!isValidName(val, 64)) return ParseError.InvalidValue;
-            cfg.node_id = val;
-        } else if (matchValueFlag(arg, args, &i, "--advertise-addr")) |val| {
-            if (val.len == 0) return ParseError.InvalidValue;
-            cfg.advertise_addr = val;
-        } else if (matchValueFlag(arg, args, &i, "--admin-token")) |val| {
-            if (val.len == 0 or val.len > MAX_ADMIN_TOKEN_LEN) return ParseError.InvalidValue;
-            cfg.admin_token = val;
-        } else if (matchValueFlag(arg, args, &i, "--log-format")) |val| {
-            cfg.log_format = std.meta.stringToEnum(LogFormat, val) orelse return ParseError.InvalidValue;
-        } else if (std.mem.startsWith(u8, arg, "--")) {
-            return ParseError.UnknownFlag;
-        } else {
+        } else if (try parseLimitOrNetFlag(&cfg, arg, args, &i)) {
+            continue;
+        } else if (!(try parseStorageOrClusterFlag(&cfg, arg, args, &i))) {
             return ParseError.UnknownFlag;
         }
     }

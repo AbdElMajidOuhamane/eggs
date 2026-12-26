@@ -61,6 +61,47 @@ pub fn isValidAppName(name: []const u8) bool {
     return config.isValidName(name, config.MAX_APP_NAME_LEN);
 }
 
+const HeaderState = struct {
+    content_length: usize = 0,
+    keep_alive: bool,
+    is_websocket: bool = false,
+    forwarded: bool = false,
+    auth_bearer: ?[]const u8 = null,
+    egg_id_header: ?[]const u8 = null,
+    egg_app_header: ?[]const u8 = null,
+};
+
+fn parseHeaderLine(line: []const u8, st: *HeaderState) bool {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return false;
+    const name = std.mem.trim(u8, line[0..colon], " \t");
+    const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+
+    if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+        st.content_length = std.fmt.parseInt(usize, value, 10) catch return false;
+    } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+        if (std.ascii.eqlIgnoreCase(value, "close")) {
+            st.keep_alive = false;
+        } else if (std.ascii.eqlIgnoreCase(value, "keep-alive")) {
+            st.keep_alive = true;
+        }
+    } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+        if (std.ascii.eqlIgnoreCase(value, "websocket")) st.is_websocket = true;
+    } else if (std.ascii.eqlIgnoreCase(name, "x-eggs-forwarded")) {
+        if (std.mem.eql(u8, value, "1")) st.forwarded = true;
+    } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+        if (value.len > "Bearer ".len and std.ascii.eqlIgnoreCase(value[0.."Bearer ".len], "Bearer ")) {
+            st.auth_bearer = std.mem.trim(u8, value["Bearer ".len..], " \t");
+        }
+    } else if (std.ascii.eqlIgnoreCase(name, "x-egg-id")) {
+        st.egg_id_header = value;
+    } else if (std.ascii.eqlIgnoreCase(name, "x-egg-app")) {
+        st.egg_app_header = value;
+    } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+        if (std.ascii.eqlIgnoreCase(value, "chunked")) return false;
+    }
+    return true;
+}
+
 pub fn parseRequest(buf: []const u8) ParseResult {
     const header_sep = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return .incomplete;
     const header_end = header_sep + 4;
@@ -79,60 +120,24 @@ pub fn parseRequest(buf: []const u8) ParseResult {
     const version = rest[sp2 + 1 ..];
     if (target.len == 0 or !std.mem.startsWith(u8, version, "HTTP/1.")) return .invalid;
 
-    var content_length: usize = 0;
-    var keep_alive = std.mem.eql(u8, version, "HTTP/1.1");
-    var is_websocket = false;
-    var forwarded = false;
-    var auth_bearer: ?[]const u8 = null;
-    var egg_id_header: ?[]const u8 = null;
-    var egg_app_header: ?[]const u8 = null;
-
+    var st: HeaderState = .{ .keep_alive = std.mem.eql(u8, version, "HTTP/1.1") };
     var pos: usize = line_end + 2;
     while (pos < head.len) {
         const next_rel = std.mem.indexOf(u8, head[pos..], "\r\n");
         const line = if (next_rel) |rel| head[pos .. pos + rel] else head[pos..];
         pos += if (next_rel) |rel| rel + 2 else head.len - pos;
-
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return .invalid;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-
-        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            content_length = std.fmt.parseInt(usize, value, 10) catch return .invalid;
-        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
-            if (std.ascii.eqlIgnoreCase(value, "close")) {
-                keep_alive = false;
-            } else if (std.ascii.eqlIgnoreCase(value, "keep-alive")) {
-                keep_alive = true;
-            }
-        } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
-            if (std.ascii.eqlIgnoreCase(value, "websocket")) {
-                is_websocket = true;
-            }
-        } else if (std.ascii.eqlIgnoreCase(name, "x-eggs-forwarded")) {
-            if (std.mem.eql(u8, value, "1")) forwarded = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
-            if (value.len > "Bearer ".len and std.ascii.eqlIgnoreCase(value[0.."Bearer ".len], "Bearer ")) {
-                auth_bearer = std.mem.trim(u8, value["Bearer ".len..], " \t");
-            }
-        } else if (std.ascii.eqlIgnoreCase(name, "x-egg-id")) {
-            egg_id_header = value;
-        } else if (std.ascii.eqlIgnoreCase(name, "x-egg-app")) {
-            egg_app_header = value;
-        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            if (std.ascii.eqlIgnoreCase(value, "chunked")) return .invalid;
-        }
+        if (!parseHeaderLine(line, &st)) return .invalid;
     }
 
-    if (content_length > config.MAX_REQ_BODY_BYTES) return .payload_too_large;
+    if (st.content_length > config.MAX_REQ_BODY_BYTES) return .payload_too_large;
 
     const avail_body = buf.len - header_end;
-    const body_in_head = @min(avail_body, content_length);
-    const route = matchRoute(method, target, egg_id_header, egg_app_header);
+    const body_in_head = @min(avail_body, st.content_length);
+    const route = matchRoute(method, target, st.egg_id_header, st.egg_app_header);
 
     switch (route) {
         .health, .stats, .metrics, .list, .deploy, .hibernate, .alarm_set, .alarm_cancel, .not_found => {
-            if (avail_body < content_length) return .incomplete;
+            if (avail_body < st.content_length) return .incomplete;
         },
         .egg => {},
     }
@@ -141,16 +146,61 @@ pub fn parseRequest(buf: []const u8) ParseResult {
         .method = method,
         .target = target,
         .header_end = header_end,
-        .content_length = content_length,
+        .content_length = st.content_length,
         .body_in_head = body_in_head,
-        .keep_alive = keep_alive,
-        .is_websocket = is_websocket,
-        .forwarded = forwarded,
-        .auth_bearer = auth_bearer,
-        .egg_id_header = egg_id_header,
-        .egg_app_header = egg_app_header,
+        .keep_alive = st.keep_alive,
+        .is_websocket = st.is_websocket,
+        .forwarded = st.forwarded,
+        .auth_bearer = st.auth_bearer,
+        .egg_id_header = st.egg_id_header,
+        .egg_app_header = st.egg_app_header,
         .route = route,
     } };
+}
+
+fn matchControlRoute(method: []const u8, path: []const u8, query: []const u8) ?Route {
+    if (std.mem.eql(u8, path, "/_eggs/health")) return .health;
+    if (std.mem.eql(u8, path, "/_eggs/stats")) return .stats;
+    if (std.mem.eql(u8, path, "/_eggs/metrics")) return .metrics;
+    if (std.mem.eql(u8, path, "/_eggs/list")) return .list;
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/_eggs/deploy")) {
+        return .{ .deploy = query };
+    }
+
+    const hib_prefix = "/_eggs/hibernate/";
+    if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, path, hib_prefix)) {
+        const id = path[hib_prefix.len..];
+        return if (isValidEggId(id)) .{ .hibernate = .{ .app_name = "default", .id = id } } else .not_found;
+    }
+
+    const alarm_prefix = "/_eggs/alarm/";
+    if (std.mem.startsWith(u8, path, alarm_prefix)) {
+        const id = path[alarm_prefix.len..];
+        if (!isValidEggId(id)) return .not_found;
+        if (std.mem.eql(u8, method, "POST")) return .{ .alarm_set = .{ .app_name = "default", .id = id, .query = query } };
+        if (std.mem.eql(u8, method, "DELETE")) return .{ .alarm_cancel = .{ .app_name = "default", .id = id } };
+        return .not_found;
+    }
+
+    const ctrl_apps_prefix = "/_eggs/apps/";
+    if (!std.mem.startsWith(u8, path, ctrl_apps_prefix)) return null;
+
+    const after_apps = path[ctrl_apps_prefix.len..];
+    const s1 = std.mem.indexOfScalar(u8, after_apps, '/') orelse return .not_found;
+    const app_name = after_apps[0..s1];
+    if (!isValidAppName(app_name)) return .not_found;
+    const rem = after_apps[s1 + 1 ..];
+    if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, rem, "hibernate/")) {
+        const id = rem["hibernate/".len..];
+        return if (isValidEggId(id)) .{ .hibernate = .{ .app_name = app_name, .id = id } } else .not_found;
+    }
+    if (std.mem.startsWith(u8, rem, "alarm/")) {
+        const id = rem["alarm/".len..];
+        if (!isValidEggId(id)) return .not_found;
+        if (std.mem.eql(u8, method, "POST")) return .{ .alarm_set = .{ .app_name = app_name, .id = id, .query = query } };
+        if (std.mem.eql(u8, method, "DELETE")) return .{ .alarm_cancel = .{ .app_name = app_name, .id = id } };
+    }
+    return .not_found;
 }
 
 fn matchRoute(
@@ -163,58 +213,7 @@ fn matchRoute(
     const path = if (qmark) |q| target[0..q] else target;
     const query = if (qmark) |q| target[q + 1 ..] else "";
 
-    if (std.mem.eql(u8, path, "/_eggs/health")) return .health;
-    if (std.mem.eql(u8, path, "/_eggs/stats")) return .stats;
-    if (std.mem.eql(u8, path, "/_eggs/metrics")) return .metrics;
-    if (std.mem.eql(u8, path, "/_eggs/list")) return .list;
-    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/_eggs/deploy")) {
-        return .{ .deploy = query };
-    }
-
-    const hib_prefix = "/_eggs/hibernate/";
-    if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, path, hib_prefix)) {
-        const id = path[hib_prefix.len..];
-        if (isValidEggId(id)) return .{ .hibernate = .{ .app_name = "default", .id = id } };
-        return .not_found;
-    }
-
-    const alarm_prefix = "/_eggs/alarm/";
-    if (std.mem.startsWith(u8, path, alarm_prefix)) {
-        const id = path[alarm_prefix.len..];
-        if (!isValidEggId(id)) return .not_found;
-        if (std.mem.eql(u8, method, "POST")) {
-            return .{ .alarm_set = .{ .app_name = "default", .id = id, .query = query } };
-        }
-        if (std.mem.eql(u8, method, "DELETE")) {
-            return .{ .alarm_cancel = .{ .app_name = "default", .id = id } };
-        }
-        return .not_found;
-    }
-
-    const ctrl_apps_prefix = "/_eggs/apps/";
-    if (std.mem.startsWith(u8, path, ctrl_apps_prefix)) {
-        const after_apps = path[ctrl_apps_prefix.len..];
-        const s1 = std.mem.indexOfScalar(u8, after_apps, '/') orelse return .not_found;
-        const app_name = after_apps[0..s1];
-        if (!isValidAppName(app_name)) return .not_found;
-        const rem = after_apps[s1 + 1 ..];
-        if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, rem, "hibernate/")) {
-            const id = rem["hibernate/".len..];
-            if (isValidEggId(id)) return .{ .hibernate = .{ .app_name = app_name, .id = id } };
-            return .not_found;
-        }
-        if (std.mem.startsWith(u8, rem, "alarm/")) {
-            const id = rem["alarm/".len..];
-            if (!isValidEggId(id)) return .not_found;
-            if (std.mem.eql(u8, method, "POST")) {
-                return .{ .alarm_set = .{ .app_name = app_name, .id = id, .query = query } };
-            }
-            if (std.mem.eql(u8, method, "DELETE")) {
-                return .{ .alarm_cancel = .{ .app_name = app_name, .id = id } };
-            }
-        }
-        return .not_found;
-    }
+    if (matchControlRoute(method, path, query)) |ctrl| return ctrl;
 
     const apps_prefix = "/apps/";
     if (std.mem.startsWith(u8, path, apps_prefix)) {
@@ -292,6 +291,34 @@ pub fn buildPeerForwardRequest(
     return buildRewriteRequest(out, req, raw_buf, req.target, null, true);
 }
 
+fn appendForwardHeaders(
+    out: []u8,
+    pos: *usize,
+    raw_headers: []const u8,
+    is_websocket: bool,
+) error{BufferTooSmall}!bool {
+    var hpos: usize = 0;
+    var has_egg_header = false;
+    while (hpos < raw_headers.len) {
+        const next_rel = std.mem.indexOf(u8, raw_headers[hpos..], "\r\n");
+        const line = if (next_rel) |rel| raw_headers[hpos .. hpos + rel] else raw_headers[hpos..];
+        hpos += if (next_rel) |rel| rel + 2 else raw_headers.len - hpos;
+
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!is_websocket and std.ascii.eqlIgnoreCase(name, "connection")) continue;
+        if (std.ascii.eqlIgnoreCase(name, "x-egg-id")) has_egg_header = true;
+
+        if (pos.* + line.len + 2 > out.len) return error.BufferTooSmall;
+        @memcpy(out[pos.* .. pos.* + line.len], line);
+        pos.* += line.len;
+        out[pos.*] = '\r';
+        out[pos.* + 1] = '\n';
+        pos.* += 2;
+    }
+    return has_egg_header;
+}
+
 fn buildRewriteRequest(
     out: []u8,
     req: ParsedRequest,
@@ -310,26 +337,7 @@ fn buildRewriteRequest(
 
     const head = raw_buf[0 .. req.header_end - 4];
     const line_end = std.mem.indexOf(u8, head, "\r\n") orelse unreachable;
-    var hpos: usize = line_end + 2;
-    var has_egg_header = false;
-
-    while (hpos < head.len) {
-        const next_rel = std.mem.indexOf(u8, head[hpos..], "\r\n");
-        const line = if (next_rel) |rel| head[hpos .. hpos + rel] else head[hpos..];
-        hpos += if (next_rel) |rel| rel + 2 else head.len - hpos;
-
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        if (!req.is_websocket and std.ascii.eqlIgnoreCase(name, "connection")) continue;
-        if (std.ascii.eqlIgnoreCase(name, "x-egg-id")) has_egg_header = true;
-
-        if (pos + line.len + 2 > out.len) return error.BufferTooSmall;
-        @memcpy(out[pos .. pos + line.len], line);
-        pos += line.len;
-        out[pos] = '\r';
-        out[pos + 1] = '\n';
-        pos += 2;
-    }
+    const has_egg_header = try appendForwardHeaders(out, &pos, head[line_end + 2 ..], req.is_websocket);
 
     if (egg_id) |id| {
         if (!has_egg_header) {

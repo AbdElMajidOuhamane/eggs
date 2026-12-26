@@ -2,7 +2,7 @@ const std = @import("std");
 const counting = @import("core/counting_allocator.zig");
 const fuzz = @import("testing/fuzz.zig");
 
-// ── Deterministic parser & state-machine fuzzers (TigerStyle) ──
+// ── Deterministic parser & state-machine fuzzers ──
 // Each target exposes `main(gpa, FuzzArgs)` plus `events_smoke` (fast CI cap)
 // and `events_default` (null = unbounded, for long runs).
 // Usage: zig build fuzz -- <target|smoke> [seed] [--events-max=N]
