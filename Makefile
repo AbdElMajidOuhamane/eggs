@@ -1,4 +1,4 @@
-.PHONY: build install uninstall fmt test ci fuzz fuzz-one fuzz-canary cov doctor
+.PHONY: build install uninstall fmt test ci fuzz fuzz-one fuzz-canary cov bench doctor
 
 ZIGFLAGS ?=
 FUZZ ?= http
@@ -51,6 +51,9 @@ fuzz-one:
 # Canary must FAIL (proves fuzzer failures propagate); `!` inverts the exit code.
 fuzz-canary:
 	! zig build fuzz -Doptimize=ReleaseSafe $(ZIGFLAGS) -- canary 1
+
+bench:
+	zig build bench -Doptimize=ReleaseFast $(ZIGFLAGS)
 
 # DWARF machine-code line coverage via kcov.
 KCOV ?= kcov
