@@ -10,4 +10,5 @@ comptime {
     _ = @import("storage/s3.zig");
     _ = @import("lifecycle/alarm.zig");
     _ = @import("lifecycle/egg_table.zig");
+    _ = @import("safety_tests.zig");
 }
