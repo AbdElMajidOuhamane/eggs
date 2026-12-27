@@ -13,7 +13,7 @@ This guide shows how to write an Egg module that handles HTTP requests, persists
 
 ## 1. Export `fetch(req, ctx)`
 
-An Egg is a Fairyfly ESM module (`.js` or `.ts`, as supported by your `ff` binary) loaded by `runtime/egg_boot.js` inside an isolated `ff` process.
+An Egg is a Fairyfly ESM module (`.js` or `.ts`, as supported by your `ff` binary) loaded by the embedded `runtime/egg_boot.js` bootstrapper (materialized to `<data_dir>/.runtime/`) inside an isolated `ff` process.
 
 ```js
 export default {
@@ -81,6 +81,8 @@ export default {
 ```
 
 Each Egg process has its own module state and its own `egg.db`. Module-level variables such as `schemaReady` reset when the process hibernates and re-hatches; the database file persists. (In `--isolation=pool`, a worker process is shared by multiple Eggs: each Egg gets its own `ctx`/`Database`, but module-level variables are shared by Eggs handled by that worker.)
+
+For non-SQLite files, `ctx.dir` exposes the Egg's private directory (`<egg_dir>`) as an absolute path. It is writable under the default sandbox (`--allow-write=<egg_dir>`) and is used by the `kv` and `queues` examples for stores like `${ctx.dir}/store.kv` and `${ctx.dir}/queue.db`.
 
 For online snapshots, `ctx.backup()` runs `PRAGMA wal_checkpoint(PASSIVE)` and returns `true` (or `false` if no database is open), and `ctx.serialize()` checkpoints and returns the bytes of `<egg_dir>/egg.db` (or `null` if unavailable).
 

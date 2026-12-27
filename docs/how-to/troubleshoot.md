@@ -13,8 +13,13 @@ This page lists failure modes and limitations that follow directly from the curr
 
 - **`io_uring unavailable`**: On Linux the default binary uses `io_uring`. Use the Linux `epoll` release binary, or pass `--security-opt seccomp=seccomp-iouring.json` in Docker. There is no runtime fallback.
 - **Argument errors**: Unknown flags, missing flag values, invalid numbers, duplicate apps, or too many apps print a short `error:` line with a `hint: run '<cmd> --help' ...` message and exit `1`. Deploy also errors if `--entry` is missing.
-- **`--help`**: Exits immediately after printing usage; arguments after `--help` are not parsed.
-- **Pool/zygote mode startup**: Ensure `runtime/egg_pool_worker.js` (or `--pool-boot-js`) and `runtime/egg_boot.js` (or `--boot-js`) are present relative to the daemon's CWD; standby zygotes/workers use `resolvePathStrict` and fail closed if those files or the entry path are missing.
+- **`--help` / `--version`**: Both exit immediately after printing; arguments after `--help` or `--version` are not parsed. `eggs version` (as the first argument) prints the same version line. Use `eggs --version` when reporting startup issues.
+- **Fairyfly `ff` not found or invalid**: Startup resolves `ff` from `PATH`, the directory containing the `eggs` binary, then `~/.local/bin/ff`, validating each with `ff --version`. Errors look like:
+  - `error: Fairyfly runtime 'ff' not found (checked PATH, next to eggs, and ~/.local/bin/ff)` — install `ff` (the printed curl hint) or pass `--ff-bin <path>`.
+  - `error: '<path>' is not a valid Fairyfly runtime (failed 'ff --version' check)` — the binary is not Fairyfly or `--version` did not print `ff <x.y.z>`.
+  - `error: Fairyfly runtime '<path>' is vX.Y.Z, but eggs requires >= v0.6.0` — upgrade `ff`, or pass a newer binary with `--ff-bin`.
+  Candidate directories, non-executable files, unrelated binaries, and old versions are skipped during auto-detection; explicit `--ff-bin` disables the fallback directories.
+- **Bootstrappers / pool/zygote mode startup**: The process bootstrapper (`runtime/egg_boot.js`) and pool worker (`runtime/egg_pool_worker.js`) are embedded in the binary and written to `<data_dir>/.runtime/` at startup, so they do not need to exist in the CWD. Only when passing custom `--boot-js` / `--pool-boot-js` paths must those files exist relative to the daemon's CWD (or be absolute); standby zygotes and pool workers resolve them with `resolvePathStrict` and fail closed if the script or entry path is missing. If materialization fails (for example an unwritable `--data-dir`), startup fails.
 
 See [CLI Flags](../reference/api-and-cli.md#cli-flags-eggs) for accepted syntax and defaults.
 

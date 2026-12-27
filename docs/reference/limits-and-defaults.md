@@ -14,6 +14,9 @@ Default app Eggs live under `<data_dir>/eggs/<id>/`; named app Eggs live under `
 
 ```text
 .eggs-data/
+├── .runtime/
+│   ├── egg_boot.js        # embedded process/zygote bootstrapper
+│   └── egg_pool_worker.js # embedded pool worker
 ├── eggs/
 │   ├── alpha/
 │   │   ├── egg.db        # alpha's private SQLite database
@@ -25,13 +28,14 @@ Default app Eggs live under `<data_dir>/eggs/<id>/`; named app Eggs live under `
 │       ├── egg.db
 │       └── lease.txt
 └── apps/
-    └── chat/
+    └── wsecho/
         └── eggs/
             └── room-1/
                 ├── egg.db
-                ├── lease.txt
-                └── alarm.txt
+                └── lease.txt
 ```
+
+`<data_dir>/.runtime/` is created when either `--boot-js` or `--pool-boot-js` is not explicitly set. Startup atomically writes (temp file + rename) the embedded `egg_boot.js` and `egg_pool_worker.js` there on every launch, overwriting previous copies; an explicit `--boot-js` or `--pool-boot-js` override uses the custom path instead.
 
 `lease.txt` is written atomically via temp file + rename:
 
@@ -111,6 +115,9 @@ Only `egg.db` is uploaded as a snapshot; SQLite `-wal` and `-shm` sidecar files 
 | `MAX_POOL_SOCKETS` | `MAX_CONNS` (`128`) | Maximum idle upstream keep-alive TCP sockets in `UpstreamPool` |
 | `MAX_WAL_FRAMES` | `4096` | Maximum SQLite WAL frames inspected per WAL parse/delta |
 | `MAX_ETAG_LEN` | `128` | Maximum stored S3 ETag length |
+| `MIN_FF_VERSION` (`runtime_assets.zig`) | `0.6.0` | Minimum Fairyfly version accepted by the startup `ff --version` check |
+| `PROBE_TIMEOUT_MS` (`runtime_assets.zig`) | `1000` | Timeout for the `ff --version` probe (and its stdout/stderr read) |
+| `MAX_PATH_ENTRIES` (`runtime_assets.zig`) | `256` | Maximum `PATH` entries inspected when auto-detecting `ff` |
 | `MAX_CONTEXTS` (runtime pool worker) | `64` | LRU Egg context cap inside `runtime/egg_pool_worker.js` |
 
 ### Timeouts and Intervals
@@ -135,6 +142,7 @@ Each preallocated `Conn` contains a 32 KB read buffer, a 64 KB write buffer, and
 
 ## Related
 
-- [API & CLI Reference](api-and-cli.md) — flags, routes, and status codes.
+- [API & CLI Reference](api-and-cli.md) — flags, routes, status codes, and startup checks.
+- [Bootstrapper Endpoints](bootstrapper-endpoints.md) — internal `/__eggs/*` routes.
 - [Sync State with S3](../how-to/sync-state-with-s3.md) — S3 configuration.
 - [How `eggs` Works](../explanation/how-eggs-works.md) — architecture context.

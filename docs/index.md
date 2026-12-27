@@ -81,5 +81,6 @@ New to `eggs`? Use these pages by what you need right now. Every page follows th
 
 ## More
 
+- [Examples](../examples/README.md) — 25 runnable examples covering state, storage, WebSockets, alarms, RPC, and AI agents.
 - [Benchmarks (`eggs` vs `workerd`)](../bench/vs-workerd/README.md) — reproducible SQLite actor benchmark suite.
 - [Writing documentation](README.md) — how these docs are organized and templates for new pages.

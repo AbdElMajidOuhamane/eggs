@@ -11,13 +11,14 @@ In this tutorial you will install `eggs`, run a SQLite-backed counter Egg, hatch
 
 ## Installation
 
-1. **Install Fairyfly (`ff` 0.6.0+)** on `PATH` (or pass `--ff-bin /path/to/ff`):
+1. **Install Fairyfly (`ff` 0.6.0+)**:
    ```sh
    curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/ff/main/install.sh | sh
    ```
-2. **Download the `eggs` release archive** for your platform (`linux-x86_64`, `linux-aarch64`, or `macos-aarch64`) and extract `eggs` + `runtime/egg_boot.js` (plus `runtime/egg_pool_worker.js` if you plan to use `--isolation=pool`, and `seccomp-iouring.json` for Linux Docker). Put `eggs` on your `PATH`.
+   `eggs` resolves `ff` at startup by checking `PATH`, then next to the `eggs` binary, then `~/.local/bin/ff`, and verifies that `ff --version` reports at least 0.6.0. Pass `--ff-bin /path/to/ff` to use a specific binary.
+2. **Download the `eggs` release archive** for your platform (`linux-x86_64`, `linux-aarch64`, or `macos-aarch64`) and extract the `eggs` binary (plus `seccomp-iouring.json` for Linux Docker). Put `eggs` on your `PATH`.
 
-The default `--boot-js` (`runtime/egg_boot.js`) and `--pool-boot-js` (`runtime/egg_pool_worker.js`) paths are relative to the daemon's current working directory, so run from the extracted release directory or pass absolute paths with `--boot-js` / `--pool-boot-js`.
+The Fairyfly bootstrappers (`runtime/egg_boot.js` and `runtime/egg_pool_worker.js`) are embedded in the `eggs` binary and materialized into `<data_dir>/.runtime/` on startup, so no separate runtime files are required. Use `--boot-js <path>` or `--pool-boot-js <path>` only to override the embedded scripts with custom ones. Run `eggs --version` (or `eggs version`) to check the installed build.
 
 On Linux, `eggs` uses `io_uring` by default. If `io_uring` is unavailable on your host kernel or container, `eggs` prints `eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll` and exits — use the Linux `epoll` release binary instead, or on Docker pass `--security-opt seccomp=seccomp-iouring.json` so `io_uring` and `--simple-sandbox` both work.
 
@@ -98,6 +99,9 @@ Default app Eggs live under `<data_dir>/eggs/<id>/`; named app Eggs live under `
 
 ```text
 .eggs-data/
+├── .runtime/
+│   ├── egg_boot.js        # embedded process/zygote bootstrapper (written at startup)
+│   └── egg_pool_worker.js # embedded pool worker (written at startup)
 ├── eggs/
 │   ├── alpha/
 │   │   ├── egg.db        # alpha's private SQLite database
@@ -107,12 +111,11 @@ Default app Eggs live under `<data_dir>/eggs/<id>/`; named app Eggs live under `
 │       ├── egg.db
 │       └── lease.txt
 └── apps/
-    └── chat/
+    └── wsecho/
         └── eggs/
             └── room-1/
                 ├── egg.db
-                ├── lease.txt
-                └── alarm.txt
+                └── lease.txt
 ```
 
 `lease.txt` is written atomically via temp file + rename:
@@ -142,41 +145,43 @@ With S3 sync enabled, remote objects also exist under `/<bucket>/eggs/<app>/<id>
 ```sh
 eggs \
   --entry counter.js \
-  --app chat=chat.js \
+  --app alarm=examples/alarm/index.js \
+  --app wsecho=examples/wsecho/index.js \
   --port 8787 \
   --idle-ms 5000
 ```
 
-Test the `chat` app:
+Test the `alarm` app:
 
 ```sh
 # Schedule an alarm on room-1 (fires in 500ms; daemon checks every 100ms)
-curl -s -X POST -H "Content-Type: application/json" -d '{"in_ms":500}' \
-  http://127.0.0.1:8787/apps/chat/eggs/room-1/schedule
+curl -s -X POST -H "Content-Type: application/json" \
+  -d '{"delayMs":500,"note":"wake-up"}' \
+  http://127.0.0.1:8787/apps/alarm/eggs/room-1/schedule
 
-# Wait past in_ms plus sweep timing, then read history (alarms_run will be 1)
+# Wait past delayMs plus sweep timing, then read status (firedCount will be 1)
 sleep 1
-curl -s http://127.0.0.1:8787/apps/chat/eggs/room-1/history
+curl -s http://127.0.0.1:8787/apps/alarm/eggs/room-1/status
 ```
 
 You can also schedule/cancel alarms through the control API (protected when `--admin-token` is set):
 
 ```sh
-curl -s -X POST "http://127.0.0.1:8787/_eggs/apps/chat/alarm/room-1?in_ms=500"
-curl -s -X DELETE "http://127.0.0.1:8787/_eggs/apps/chat/alarm/room-1"
+curl -s -X POST "http://127.0.0.1:8787/_eggs/apps/wsecho/alarm/room-1?in_ms=500"
+curl -s -X DELETE "http://127.0.0.1:8787/_eggs/apps/wsecho/alarm/room-1"
 ```
 
-Connect to the WebSocket room using Fairyfly:
+Connect to the `wsecho` WebSocket room using Fairyfly:
 
 ```sh
 ff -e '
-const ws = new WebSocket("ws://127.0.0.1:8787/apps/chat/eggs/room-1/ws");
+const ws = new WebSocket("ws://127.0.0.1:8787/apps/wsecho/eggs/room-1/ws");
 ws.onopen = () => ws.send("hello from ff");
 ws.onmessage = (e) => { console.log(e.data); ws.close(); };
 ' --allow-net=127.0.0.1:8787
 ```
 
-**Success check:** the alarm fires and appears in the room history, and the WebSocket client receives a message back.
+**Success check:** the alarm fires (`firedCount: 1`) with the `wake-up` entry in its history, and the WebSocket client receives `[room-1] hello from ff`.
 
 ## Optional Next Experiments
 
@@ -191,5 +196,6 @@ Try the newer scaling and connection features:
 
 - [Write an Egg](../how-to/write-an-egg.md) — build your own HTTP + SQLite + WebSocket module.
 - [Build Your First AI Agent](build-your-first-ai-agent.md) — apply the same ideas to a stateful agent.
+- [Examples](../../examples/README.md) — browse all 25 runnable examples.
 - [How `eggs` Works](../explanation/how-eggs-works.md) — understand the actor and lifecycle model.
 - [API & CLI Reference](../reference/api-and-cli.md) — every route, status code, and flag.

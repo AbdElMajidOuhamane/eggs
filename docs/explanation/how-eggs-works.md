@@ -31,7 +31,8 @@ eggs daemon (Zig + libxev, < 1 MB)
    │
    ▼
 Isolated ff process (127.0.0.1:<port>) — or shared worker with --isolation=pool
-   ├── runtime/egg_boot.js opens <data_dir>/.../eggs/<id>/egg.db (WAL + NORMAL)
+   ├── bootstrapper (embedded; materialized to <data_dir>/.runtime/egg_boot.js)
+   │   opens <data_dir>/.../eggs/<id>/egg.db (WAL + NORMAL)
    ├── Permissions/caps: --allow-read/write/net/env, --max-heap, --max-stack,
    │   --cpu-budget, --max-log-bytes, --max-connections, optional --worker-heap,
    │   --wall-timeout, --deny-net, Linux --simple-sandbox
@@ -44,7 +45,7 @@ The key idea is that **identity is the unit of state and isolation**. An Egg ID 
 
 ## Core Capabilities
 
-- **Process-level isolation**: By default each active Egg runs in its own `ff` OS process (QuickJS-ng) with deny-by-default permissions, resource caps, `FF_WATCH_PARENT` orphan cleanup, a random per-process internal token, and Linux Landlock + seccomp-bpf (`--simple-sandbox`, enabled by default on Linux). Optional `--zygote-pool` pre-warms standby `ff` processes per app for fast activation; optional `--isolation=pool --pool-workers N` multiplexes Eggs across shared workers.
+- **Process-level isolation**: By default each active Egg runs in its own `ff` OS process (QuickJS-ng) with deny-by-default permissions, resource caps, `FF_WATCH_PARENT` orphan cleanup, a random per-process internal token, and Linux Landlock + seccomp-bpf (`--simple-sandbox`, enabled by default on Linux). Optional `--zygote-pool` pre-warms standby `ff` processes per app for fast activation; optional `--isolation=pool --pool-workers N` multiplexes Eggs across shared workers. The bootstrappers are embedded in the binary and materialized to `<data_dir>/.runtime/` at startup, and `eggs` validates the auto-detected `ff` binary (`>= 0.6.0`) before serving.
 - **Per-Egg SQLite database**: Every Egg gets its own `egg.db` opened in `WAL` mode (`synchronous = NORMAL`); state survives hibernation and syncs to S3/R2 when configured (snapshots, incremental WAL segments/manifests, and remote alarms).
 - **HTTP, streaming, WebSockets & SSE**: Proxies HTTP/1.1 with `Content-Length` bodies up to 4 MB, streams arbitrary-size responses through fixed buffers, reuses upstream Egg keep-alive sockets for framed responses, and tunnels WebSocket upgrades bidirectionally. `--ws-hibernate-ms` parks idle WS/SSE connections locally (WS pong, SSE keepalive comments) so Eggs can hibernate and reconnect on wake.
 - **Alarms**: `ctx.setAlarm(delayMs)` writes `<egg_dir>/alarm.txt`; the 100 ms sweep syncs and fires due alarms (max 16 per sweep), hatching cold Eggs for due alarms. With S3 enabled, control-API alarms can be replicated to `alarm.json` and discovered via a periodic `ListObjectsV2` scan.

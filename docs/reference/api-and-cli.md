@@ -177,18 +177,18 @@ Value flags accept both `--flag value` and `--flag=value`. Boolean flags must be
 | `--host <ip>` | `127.0.0.1` | Bind IP (parsed as an IP address literal) |
 | `--port <n>` | `8787` | Listen port, `1..65535` |
 | `--base-port <n>` | `19000` | First loopback port for Egg slots (`base + slot_index`); must be non-zero and `base + 128 <= 65535` (max `65407`). Zygote slots use `base + 128 + slot`, pool worker slots `base + 192 + worker_index` |
-| `--data-dir <path>` | `.eggs-data` | Root for per-Egg SQLite DBs, leases, and alarm files |
+| `--data-dir <path>` | `.eggs-data` | Root for per-Egg SQLite DBs, leases, alarm files, and materialized embedded bootstrappers (`<data_dir>/.runtime/`) |
 | `--entry <path>` | `examples/counter.js` | Entry module for the `default` app |
 | `--app <name>=<path>` | *(none)* | Adds a named app. Repeatable, validates name (1..32 `[a-zA-Z0-9_-]`) and non-empty path, rejects duplicates (including `default`), total apps limited to `MAX_APPS = 16` including `default` — so at most 15 `--app` flags |
-| `--boot-js <path>` | `runtime/egg_boot.js` | Bootstrapper script passed to `ff` in process isolation mode |
-| `--ff-bin <path>` | `ff` | Fairyfly executable |
+| `--boot-js <path>` | *(embedded)* | Overrides the process/zygote bootstrapper. When omitted, the embedded script is materialized to `<data_dir>/.runtime/egg_boot.js` at startup |
+| `--ff-bin <path>` | *(auto-detect `ff`)* | Fairyfly executable. Default resolution tries `PATH`, then the directory of the `eggs` executable, then `~/.local/bin/ff`; each candidate is checked with `ff --version` (must report `ff <major>.<minor>.<patch>` ≥ `0.6.0`). An explicit `--ff-bin` disables the fallback directories: a bare name searches only `PATH`, and a value containing `/` is verified directly |
 | `--idle-ms <ms>` | `30000` | Idle hibernation timeout; must be `>= 100` |
 | `--ws-hibernate-ms <ms>` | `0` | Idle WebSocket/SSE connection hibernation timeout; `>= 0`, `0` disables. Parked SSE streams get `: keepalive` comments every 15 s; parked WebSocket pings are answered locally |
 | `--zygote-pool <n>` | `0` | Pre-warmed standby `ff` zygotes per app (`0..32`; pool holds up to `MAX_ZYGOTES = 64` slots total). Used by default process isolation; standby processes are scoped to the app's eggs directory |
 | `--max-active-eggs <n>` | `128` | Maximum warm/hatching Eggs before LRU eviction (`1..128`). When at the limit, a new hatch evicts the least-recently-active warm idle Egg (`in_flight == 0`) |
 | `--isolation <mode>` | `process` | `process` (one `ff` per Egg) or `pool` (multiplex eggs across shared worker processes via `runtime/egg_pool_worker.js`) |
 | `--pool-workers <n>` | `4` | Worker slots per app target in pool mode (`1..16`; the process-wide pool holds `MAX_POOL_WORKERS = 16` workers) |
-| `--pool-boot-js <path>` | `runtime/egg_pool_worker.js` | Bootstrapper script passed to `ff` in pool mode |
+| `--pool-boot-js <path>` | *(embedded)* | Overrides the pool-mode worker script. When omitted, the embedded script is materialized to `<data_dir>/.runtime/egg_pool_worker.js` at startup |
 | `--backup-ms <ms>` | `0` | Periodic S3 backup interval; must be `>= 0`. Only has effect when S3 is enabled. Ships WAL deltas when a base snapshot epoch is available, otherwise checkpoints and uploads a full `egg.db` snapshot |
 | `--max-heap <size>` | `32MB` | Passed through as `--max-heap=<size>` to `ff` |
 | `--worker-heap <size>` | *(none)* | Optional `--worker-heap=<size>` passed to `ff` |
@@ -214,7 +214,22 @@ Value flags accept both `--flag value` and `--flag=value`. Boolean flags must be
 | `--advertise-addr <host:port>` | `<host>:<port>` | Peer-reachable address stored in remote leases; must be non-empty |
 | `--admin-token <secret>` | *(none)* | Requires `Authorization: Bearer <secret>` on protected control routes; length 1..256 |
 | `--log-format <mode>` | `auto` | Output format on `stderr`: `auto` (pretty on TTY, JSONL when piped), `pretty`, or `json` |
+| `-v, -V, --version` | — | Prints `eggs <version> (<os>-<arch>)` and exits immediately (remaining args are ignored) |
 | `-h, --help` | — | Prints usage and exits immediately (remaining args are ignored) |
+
+## Version and Startup Checks
+
+- `eggs version` (recognized only as the first argument) and `-v` / `-V` / `--version` print one line to stdout:
+
+  ```text
+  eggs 0.1.0 (macos-aarch64)
+  ```
+
+  The version comes from `build.zig.zon`; the suffix is `<os>-<arch>` from the Zig build target (for example `linux-x86_64`, `linux-aarch64`, `macos-aarch64`). Trailing arguments are ignored.
+
+- Before the server starts, `eggs` resolves the Fairyfly binary and validates `ff --version`. Without `--ff-bin`, candidates are `ff` on `PATH` (first 256 path entries), next to the `eggs` executable, then `~/.local/bin/ff`. Directories, non-executable files, binaries whose `--version` output (stdout or stderr) does not start with `ff <x.y.z>`, and versions older than `0.6.0` are skipped. If a valid candidate is not found, `eggs` prints an `error:` / `hint:` message and exits `1` (`FfNotFound`, `FfNotFairyfly`, or `FfVersionTooOld`). An explicit `--ff-bin` disables fallback search: a bare name searches only `PATH`, and a value containing `/` is verified directly.
+
+- Embedded runtime bootstrappers: if `--boot-js` or `--pool-boot-js` is not explicitly set, `eggs` creates `<data_dir>/.runtime/` and atomically writes the embedded `egg_boot.js` and `egg_pool_worker.js` there on every startup. Any explicit override path is used instead of the materialized script and is resolved relative to the daemon's CWD (or as an absolute path); standby zygotes and pool workers require the file to exist, otherwise they fail closed.
 
 ## CLI Flags (`eggs deploy`)
 

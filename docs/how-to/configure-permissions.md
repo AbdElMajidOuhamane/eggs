@@ -36,6 +36,8 @@ ff
 
 The child environment contains only `EGG_ID`, `EGG_PORT`, `EGG_DB`, `EGG_ENTRY`, `EGG_DIR`, `EGG_INTERNAL_TOKEN`, `FF_WATCH_PARENT=<eggs_pid>`, and `PATH` (if present on the daemon). `stdin` is ignored; `stdout`/`stderr` are inherited from the daemon. `EGG_INTERNAL_TOKEN` is a random per-process 32-hex-character token used to authenticate daemon↔Egg internal endpoints; clients cannot supply it (the daemon strips `X-Eggs-Internal-Token` on forwards and blocks `/__eggs/*` via Egg routes).
 
+By default, `<boot_js>` is the embedded process bootstrapper materialized to `<data_dir>/.runtime/egg_boot.js`, and `<boot_dir>` is `<data_dir>/.runtime` (the same directory holds the materialized `egg_pool_worker.js` in pool mode). If you override `--boot-js` or `--pool-boot-js`, that custom file's directory becomes `<boot_dir>` instead.
+
 By default, Eggs can only bind/connect to their own loopback port (`127.0.0.1:<port>`).
 
 ## 2. Allow Outbound Network Access

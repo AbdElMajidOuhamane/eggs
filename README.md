@@ -56,7 +56,7 @@ See [bench/vs-workerd](bench/vs-workerd/README.md) to reproduce locally or in Do
 ### Prerequisites
 
 - **Zig 0.17.1**
-- **Fairyfly (`ff` 0.6.0+)** on `PATH` (or pass `--ff-bin /path/to/ff`)
+- **Fairyfly (`ff` 0.6.0+)** — auto-detected on `PATH`, next to the `eggs` binary, or in `~/.local/bin/ff`; override with `--ff-bin /path/to/ff`
 
 ### Build & Test
 
@@ -72,7 +72,7 @@ make cov                           # kcov DWARF coverage report
 ```sh
 ./zig-out/bin/eggs \
   --entry examples/counter.js \
-  --app chat=examples/chat.js \
+  --app wsecho=examples/wsecho/index.js \
   --port 8787 \
   --idle-ms 5000 \
   --admin-token my-secret-token
@@ -94,9 +94,9 @@ Interact with isolated Eggs:
 curl -s -X POST http://127.0.0.1:8787/eggs/alpha/inc   # {"id":"alpha","count":1}
 curl -s -X POST http://127.0.0.1:8787/eggs/alpha/inc   # {"id":"alpha","count":2}
 
-# Schedule an autonomous wake-up alarm on app "chat", Egg "room-1"
+# Schedule an autonomous wake-up alarm on Egg "alpha"
 curl -s -X POST -H "Authorization: Bearer my-secret-token" \
-  "http://127.0.0.1:8787/_eggs/apps/chat/alarm/room-1?in_ms=500"
+  "http://127.0.0.1:8787/_eggs/alarm/alpha?in_ms=500"
 
 # Hibernate "alpha" (or wait 5s for idle hibernation) & wake with state intact
 curl -s -X POST -H "Authorization: Bearer my-secret-token" \
@@ -120,7 +120,7 @@ docker run --rm --security-opt seccomp=bench/vs-workerd/seccomp-iouring.json ...
 
 ## Built for Stateful AI Agents
 
-`eggs` maps 1-to-1 to stateful AI agents: each agent ID gets its own isolated process, private SQLite conversation/tool memory (`ctx.db`), WebSocket streaming, and `ctx.setAlarm()` for autonomous background follow-ups — hibernating to 0 RAM between turns. Try the runnable 3-agent pipeline in [examples/multi-agent](examples/multi-agent/README.md), the [AI agent tutorial](docs/tutorials/build-your-first-ai-agent.md), or the [multi-agent how-to guide](docs/how-to/build-multi-agent-apps.md).
+`eggs` maps 1-to-1 to stateful AI agents: each agent ID gets its own isolated process, private SQLite conversation/tool memory (`ctx.db`), WebSocket streaming, and `ctx.setAlarm()` for autonomous background follow-ups — hibernating to 0 RAM between turns. Try the runnable stateful agent in [examples/pi](examples/pi/index.js), the [AI agent tutorial](docs/tutorials/build-your-first-ai-agent.md), or the [multi-agent how-to guide](docs/how-to/build-multi-agent-apps.md).
 
 ---
 
@@ -169,6 +169,7 @@ Docs follow the [Diátaxis framework](https://diataxis.fr/) and are grouped by w
 | Guide | Description |
 |---|---|
 | [Writing Documentation](docs/README.md) | How the docs follow Diátaxis and templates for new pages |
+| [Examples](examples/README.md) | All 25 runnable examples and how to verify them |
 | [Benchmarks (`eggs` vs `workerd`)](bench/vs-workerd/README.md) | Reproducible SQLite actor benchmark suite |
 
 ---

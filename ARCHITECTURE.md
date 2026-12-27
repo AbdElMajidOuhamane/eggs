@@ -1,6 +1,6 @@
 # `eggs` Architecture
 
-`eggs` is a single-binary Zig + `libxev` stateful actor daemon built for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime. It uses Fairyfly's process-level isolation model without modifying the runtime; `runtime/egg_boot.js` runs inside each `ff` process and adapts `http.serve`, `Database`, `fs`, and WebSockets to the daemon's protocol. An opt-in multiplexed mode (`--isolation=pool`) uses `runtime/egg_pool_worker.js` to share `ff` workers across multiple Eggs.
+`eggs` is a single-binary Zig + `libxev` stateful actor daemon built for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime. It uses Fairyfly's process-level isolation model without modifying the runtime; `runtime/egg_boot.js` runs inside each `ff` process and adapts `http.serve`, `Database`, `fs`, and WebSockets to the daemon's protocol. An opt-in multiplexed mode (`--isolation=pool`) uses `runtime/egg_pool_worker.js` to share `ff` workers across multiple Eggs. Both bootstrappers are embedded into the binary at build time (`src/lifecycle/runtime_assets.zig`) and materialized into `<data_dir>/.runtime/` at startup unless overridden with `--boot-js` / `--pool-boot-js`.
 
 ---
 
@@ -11,6 +11,7 @@
 | **Language / Event Loop** | **Zig 0.17.1 + `libxev`**: Linux `io_uring` by default (or `epoll` with `-Dio_uring=false`), non-Linux native `libxev` backend (kqueue on macOS) |
 | **Unit of Compute** | **Egg** keyed by `(app_name, egg_id)` |
 | **Isolation Boundary** | Default **dedicated `ff` OS process** per active Egg slot, running `runtime/egg_boot.js`. Optional `--isolation=pool` multiplexes Eggs across bounded `ff` worker processes (`runtime/egg_pool_worker.js`) with per-Egg `ctx`/SQLite contexts. Optional `--zygote-pool` keeps pre-imported standby `ff` processes per app for fast activation |
+| **Runtime Assets & Startup** | Bootstrapper scripts are embedded via `@embedFile` and materialized atomically to `<data_dir>/.runtime/{egg_boot.js,egg_pool_worker.js}` (`--boot-js`/`--pool-boot-js` override). Startup auto-detects `ff` on `PATH`, next to the `eggs` binary, or `~/.local/bin/ff`, validates `ff --version` ≥ `0.6.0` (`MIN_FF_VERSION`), and exits with hints on not-found/invalid/too-old runtimes. `eggs version` / `-v` / `-V` / `--version` print `eggs <version> (<os>-<arch>)` from `build.zig.zon` |
 | **Capability Security** | Fairyfly deny-by-default `--allow-read/write/net/env` + resource caps + Linux `--simple-sandbox` (Landlock + seccomp, default on Linux, disabled by `--no-sandbox`). Standby zygotes/pool workers are scoped to the app's eggs directory. Client forwards strip `X-Eggs-Internal-Token`; each process gets a random internal token |
 | **Orphan Prevention** | `FF_WATCH_PARENT=<eggs_pid>` passed in the child environment |
 | **Per-Egg Storage** | Private SQLite database `<egg_dir>/egg.db`, opened with `Database.open` + `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`; bootstrapper runs `PRAGMA wal_checkpoint(PASSIVE)` on checkpoint/`ctx.backup()`/`ctx.serialize()` and `PRAGMA wal_checkpoint(TRUNCATE)` + `db.close()` on hibernate |
@@ -60,7 +61,7 @@ ff
 | `FF_WATCH_PARENT` | Set to daemon PID so Fairyfly's parent watch can terminate the child if `eggs` disappears |
 | I/O | `stdin` ignored; `stdout`/`stderr` inherited from daemon |
 
-Path resolution: the boot and entry paths use `resolvePath` (`realPathFile` if they exist, otherwise the original relative string). The Egg directory is kept as `<data_dir>`-prefixed text (potentially relative to the daemon CWD) for direct spawns; zygotes/pool workers use `resolvePathStrict` and canonicalize the app eggs directory.
+Path resolution: the entry path and any explicit `--boot-js`/`--pool-boot-js` override use `resolvePath` (`realPathFile` if they exist, otherwise the original relative string). By default `boot_js_path` is the materialized `<data_dir>/.runtime/egg_boot.js` written at startup from the embedded asset; its directory is included in `--allow-read` as `<resolved_boot_dir>`. The Egg directory is kept as `<data_dir>`-prefixed text (potentially relative to the daemon CWD) for direct spawns; zygotes/pool workers use `resolvePathStrict` and canonicalize the app eggs directory.
 
 ### Standby Zygotes (`--zygote-pool`)
 
@@ -73,7 +74,7 @@ Path resolution: the boot and entry paths use `resolvePath` (`realPathFile` if t
 
 ### Pool Isolation Mode (`--isolation=pool`)
 
-`WorkerPool` (`src/lifecycle/worker_pool.zig`) maps Eggs deterministically to shared `ff` workers running `runtime/egg_pool_worker.js` (`--pool-boot-js`, default `runtime/egg_pool_worker.js`).
+`WorkerPool` (`src/lifecycle/worker_pool.zig`) maps Eggs deterministically to shared `ff` workers running `egg_pool_worker.js` (`--pool-boot-js`, default: the embedded script materialized to `<data_dir>/.runtime/egg_pool_worker.js`).
 
 - `selectWorker(app_i, egg_id, pool_workers)` uses FNV-1a over `app_i` and the Egg ID modulo `--pool-workers` (`1..16`). `MAX_POOL_WORKERS = 16` process slots exist process-wide; each records `(app_idx, worker_slot)`.
 - Worker ports are `base_egg_port + MAX_EGGS + 64 + idx` (`base + 192 + worker_index`).
@@ -325,7 +326,7 @@ Peer forwarding (`Server.startPeerForward`) connects to the peer's advertised `h
 
 ## 7. Internal Runtime Protocol (`runtime/egg_boot.js`, `runtime/egg_pool_worker.js`)
 
-Both runtimes authenticate internal requests with `X-Eggs-Internal-Token` (random per-process token generated by daemon; clients cannot spoof because the daemon strips that header and rejects `/__eggs/*` targets on Egg routes).
+Both scripts live in `runtime/` as source, are embedded into the `eggs` binary at build time (`@embedFile` in `src/lifecycle/runtime_assets.zig`), and are materialized into `<data_dir>/.runtime/` at startup when their CLI override is not set. Both authenticate internal requests with `X-Eggs-Internal-Token` (random per-process token generated by daemon; clients cannot spoof because the daemon strips that header and rejects `/__eggs/*` targets on Egg routes).
 
 ### Process Bootstrapper (`runtime/egg_boot.js`)
 
@@ -337,7 +338,7 @@ Both runtimes authenticate internal requests with `X-Eggs-Internal-Token` (rando
 | `/__eggs/alarm` | `POST` | Requires token; `await mod.onAlarm(ctx)` if exported; `200 "alarm_ok"` or `500 "alarm_error"` (logs error) |
 | `/__eggs/hibernate` | `POST` | Requires token; once: optional `onHibernate(ctx)`, `PRAGMA wal_checkpoint(TRUNCATE)`, `db.close()`, `setTimeout(process.exit(0), 5)`; returns `200 "hibernating"`; errors caught/logged so exit still happens |
 
-Other methods/paths fall through to `mod.fetch(req, ctx)`. An unactivated standby process (`!db`, non-internal path) returns `503 "not_activated"`. The bootstrapper wraps `http.serve(url, method, body, headers)` into `{url, method, body, headers, text(), json()}` and exposes `{id, db, setAlarm(), cancelAlarm(), backup(), serialize()}` as `ctx`. On standby startup it writes `ready\n` to `/dev/fd/<FF_READY_FD>` when provided. `ctx.backup()` runs a PASSIVE checkpoint; `ctx.serialize()` checkpoints and returns the DB file bytes.
+Other methods/paths fall through to `mod.fetch(req, ctx)`. An unactivated standby process (`!db`, non-internal path) returns `503 "not_activated"`. The bootstrapper wraps `http.serve(url, method, body, headers)` into `{url, method, body, headers, text(), json()}` and exposes `{id, db, dir, setAlarm(), cancelAlarm(), backup(), serialize()}` as `ctx`, where `dir` is a getter returning the current Egg directory (from `EGG_DIR`; `""` in an unactivated standby, updated on `/__eggs/activate`). On standby startup it writes `ready\n` to `/dev/fd/<FF_READY_FD>` when provided. `ctx.backup()` runs a PASSIVE checkpoint; `ctx.serialize()` checkpoints and returns the DB file bytes.
 
 ### Pool Worker (`runtime/egg_pool_worker.js`)
 
@@ -349,7 +350,7 @@ Other methods/paths fall through to `mod.fetch(req, ctx)`. An unactivated standb
 | `/__eggs/alarm` | `POST` | Requires token; id + `X-Egg-Dir`; requires id and (existing context or dir) else `400 "missing_id"`; opens context and `await mod.onAlarm(entry.ctx)`; `200 "alarm_ok"` |
 | Other | — | Requires `X-Egg-Id` and (existing context or `X-Egg-Dir`) else `400 "missing X-Egg-Id or X-Egg-Dir"`; calls `mod.fetch(req, entry.ctx)` |
 
-The worker imports the app module once, keeps contexts in an LRU `Map` capped at `MAX_CONTEXTS = 64`, and closes the oldest context on overflow (TRUNCATE checkpoint + close, no `onHibernate`). Each context has its own `ctx` with `setAlarm`/`cancelAlarm`/`backup`/`serialize` and `Database`. It does not configure `mod.websocket` on `http.serve`.
+The worker imports the app module once, keeps contexts in an LRU `Map` capped at `MAX_CONTEXTS = 64`, and closes the oldest context on overflow (TRUNCATE checkpoint + close, no `onHibernate`). Each context has its own `ctx` with `id`, `db`, `dir` (from `X-Egg-Dir`), `setAlarm`/`cancelAlarm`/`backup`/`serialize`, and `Database`. It does not configure `mod.websocket` on `http.serve`.
 
 ---
 
@@ -377,16 +378,17 @@ eggs/
 │   ├── reference/            # Lookup-oriented: API/CLI, runtime API, bootstrapper, observability, limits
 │   └── explanation/          # Understanding-oriented: model, S3 leases, alarms, AI agent architecture
 ├── examples/
-│   ├── counter.js            # Stateful SQLite counter Egg
-│   ├── chat.js               # WebSocket + SQLite + alarm + streaming endpoints Egg
-│   ├── chat_app/             # Slack-like multi-channel chat example
-│   ├── kanban/               # Real-time multi-tenant Kanban workspace example
-│   └── multi-agent/          # 3-agent (coordinator, researcher, writer) pipeline + verify.sh
+│   ├── README.md             # Catalog of all 25 runnable examples
+│   ├── counter.js            # Compatibility entry re-exporting counter/index.js
+│   ├── verify.sh             # End-to-end verification suite for all 25 examples
+│   ├── hello/, webapi/, static-assets/, counter/, vectordb/, d1/, r2/, kv/, queues/, async/, body/
+│   ├── router/, wsecho/, wsclient/, alarm/, cron/, workflow/, rpc/, pi/
+│   └── auth-jwt/, ratelimit/, schema-api/, sse/, collab-doc/, webhooks/
 ├── runtime/
-│   ├── egg_boot.js           # Process-mode/zygote bootstrapper (SQLite WAL + WS + alarms + activate + hibernate)
-│   └── egg_pool_worker.js    # Pool-mode multiplexed worker (LRU per-Egg contexts)
+│   ├── egg_boot.js           # Process-mode/zygote bootstrapper source (embedded; materialized to <data_dir>/.runtime/)
+│   └── egg_pool_worker.js    # Pool-mode multiplexed worker source (embedded; materialized to <data_dir>/.runtime/)
 ├── src/
-│   ├── main.zig              # Daemon entrypoint, signal handlers, `eggs deploy` CLI
+│   ├── main.zig              # Daemon entrypoint, signal handlers, `eggs deploy` + `eggs version` CLI
 │   ├── unit_tests.zig        # Unit test root importing source files
 │   ├── fuzz_tests.zig        # Deterministic seed-driven fuzzer runner (11 targets + smoke/canary)
 │   ├── safety_tests.zig      # Zero-alloc hot-path/conservation/boundary safety tests
@@ -416,6 +418,7 @@ eggs/
 │   │   ├── egg_table_fuzz.zig # EggTable lifecycle fuzzer
 │   │   ├── alarm.zig         # SoA AlarmTable + alarm.txt read/write/delete
 │   │   ├── alarm_fuzz.zig    # AlarmTable fuzzer
+│   │   ├── runtime_assets.zig # Embedded bootstrapper assets, ff auto-detection and version validation
 │   │   ├── zygote.zig        # Standby zygote pool (FF_READY_FD/health, activation)
 │   │   ├── zygote_fuzz.zig   # Zygote pool fuzzer
 │   │   ├── worker_pool.zig   # Pool-mode worker map/spawn/ready/reap
@@ -436,4 +439,4 @@ eggs/
     └── zygote_lru.test.sh    # Zygote claims + LRU eviction integration
 ```
 
-Unit tests are embedded in source files and imported by `src/unit_tests.zig` (`core/counting_allocator.zig`, `core/pool.zig`, `core/config.zig`, `core/ui.zig`, `net/http.zig`, `net/upstream_pool.zig`, `net/ws_sse.zig`, `net/migration.zig`, `storage/lease.zig`, `storage/s3.zig`, `storage/wal.zig`, `lifecycle/alarm.zig`, `lifecycle/egg_table.zig`, `lifecycle/zygote.zig`, `lifecycle/worker_pool.zig`, and `safety_tests.zig`).
+Unit tests are embedded in source files and imported by `src/unit_tests.zig` (`core/counting_allocator.zig`, `core/pool.zig`, `core/config.zig`, `core/ui.zig`, `net/http.zig`, `net/upstream_pool.zig`, `net/ws_sse.zig`, `net/migration.zig`, `storage/lease.zig`, `storage/s3.zig`, `storage/wal.zig`, `lifecycle/alarm.zig`, `lifecycle/egg_table.zig`, `lifecycle/runtime_assets.zig`, `lifecycle/zygote.zig`, `lifecycle/worker_pool.zig`, and `safety_tests.zig`).

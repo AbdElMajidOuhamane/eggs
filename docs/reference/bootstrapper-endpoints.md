@@ -6,7 +6,7 @@ type: reference
 
 # Bootstrapper Endpoints
 
-`runtime/egg_boot.js` (process isolation/zygotes) and `runtime/egg_pool_worker.js` (pool isolation) serve internal routes for the `eggs` daemon. These are daemon↔runtime internals.
+`runtime/egg_boot.js` (process isolation/zygotes) and `runtime/egg_pool_worker.js` (pool isolation) serve internal routes for the `eggs` daemon. These are daemon↔runtime internals. Both scripts are embedded in the `eggs` binary and materialized to `<data_dir>/.runtime/` at startup unless `--boot-js` / `--pool-boot-js` overrides them.
 
 ## Authentication and Isolation
 
