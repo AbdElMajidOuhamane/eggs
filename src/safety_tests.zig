@@ -7,6 +7,7 @@ const config = @import("core/config.zig");
 const pool_mod = @import("core/pool.zig");
 const ui = @import("core/ui.zig");
 const http = @import("net/http.zig");
+const upstream_pool_mod = @import("net/upstream_pool.zig");
 const alarm_mod = @import("lifecycle/alarm.zig");
 const egg_table = @import("lifecycle/egg_table.zig");
 const s3 = @import("storage/s3.zig");
@@ -65,6 +66,14 @@ test "zero-alloc hot paths: http, pool, alarm, ui" {
     var line_buf: [512]u8 = undefined;
     const shutdown_line = ui.formatShutdown(&line_buf, 3, 0, false);
     try std.testing.expect(shutdown_line.len > 0);
+
+    // 5. Response head parser & upstream pool invariants
+    const raw_resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+    try std.testing.expect(http.parseResponseHead(raw_resp, false) == .ok);
+    var up: upstream_pool_mod.UpstreamPool = .{};
+    up.init();
+    try std.testing.expect(up.acquire(19000, 1) == null);
+    up.checkInvariants();
 
     try std.testing.expectEqual(@as(usize, 0), ca.alloc_count);
     try std.testing.expectEqual(@as(usize, 0), ca.bytes_allocated);

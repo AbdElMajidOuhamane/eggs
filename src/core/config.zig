@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 pub const MAX_EGGS: u16 = 128;
 pub const MAX_CONNS: u16 = 128;
 pub const MAX_APPS: u8 = 16;
+pub const MAX_REGION_PEERS: usize = 16;
 pub const MAX_ALARMS: u16 = 256;
 pub const MAX_EGG_ID_LEN: usize = 64;
 pub const MAX_APP_NAME_LEN: usize = 32;
@@ -21,7 +22,8 @@ pub const HATCH_PROBE_INTERVAL_MS: u64 = 1;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_ENV_VAL_BYTES: usize = 1024;
 pub const MAX_ADMIN_TOKEN_LEN: usize = 256;
-pub const MAX_KEEP_ALIVE_REQS: u16 = 128;
+pub const MAX_KEEP_ALIVE_REQS: u16 = 4096;
+pub const UPSTREAM_POOL_IDLE_MS: i64 = 10_000;
 pub const HEADER_READ_TIMEOUT_MS: i64 = 10_000;
 pub const BODY_IO_TIMEOUT_MS: i64 = 30_000;
 pub const KEEP_ALIVE_IDLE_TIMEOUT_MS: i64 = 15_000;
@@ -30,6 +32,7 @@ pub const INTERNAL_IO_TIMEOUT_SEC: u32 = 2;
 pub const LEASE_TTL_MS: i64 = 60_000;
 pub const LEASE_RENEW_MS: i64 = 20_000;
 pub const MAX_ALARM_DELAY_MS: i64 = 365 * 24 * 3600 * 1000;
+pub const WS_HIBERNATE_KEEPALIVE_MS: i64 = 15_000;
 
 comptime {
     assert(MAX_EGGS > 0 and MAX_EGGS % 64 == 0 and MAX_EGGS < std.math.maxInt(u16));
@@ -47,6 +50,7 @@ comptime {
     assert(HATCH_PROBE_INTERVAL_MS > 0 and HATCH_PROBE_INTERVAL_MS <= SWEEP_INTERVAL_MS);
     assert(MAX_ADMIN_TOKEN_LEN > 0 and MAX_ADMIN_TOKEN_LEN <= 1024);
     assert(MAX_KEEP_ALIVE_REQS > 0);
+    assert(UPSTREAM_POOL_IDLE_MS > 0);
     assert(HEADER_READ_TIMEOUT_MS > 0 and BODY_IO_TIMEOUT_MS > 0 and KEEP_ALIVE_IDLE_TIMEOUT_MS > 0);
     assert(S3_IO_TIMEOUT_SEC > 0 and INTERNAL_IO_TIMEOUT_SEC > 0);
     assert(LEASE_TTL_MS > LEASE_RENEW_MS and LEASE_RENEW_MS > 0);
@@ -54,10 +58,27 @@ comptime {
 }
 
 pub const LogFormat = enum { auto, pretty, json };
+pub const IsolationMode = enum { process, pool };
 
 pub const AppSpec = struct {
     name: []const u8 = "",
     entry_path: []const u8 = "",
+};
+
+pub const RegionPeer = struct {
+    region: [32]u8 = @splat(0),
+    region_len: u8 = 0,
+    host: [128]u8 = @splat(0),
+    host_len: u8 = 0,
+    port: u16 = 0,
+
+    pub fn regionSlice(self: *const RegionPeer) []const u8 {
+        return self.region[0..self.region_len];
+    }
+
+    pub fn hostSlice(self: *const RegionPeer) []const u8 {
+        return self.host[0..self.host_len];
+    }
 };
 
 pub const Config = struct {
@@ -69,7 +90,13 @@ pub const Config = struct {
     boot_js_path: []const u8 = "runtime/egg_boot.js",
     ff_bin: []const u8 = "ff",
     idle_timeout_ms: i64 = 30_000,
+    ws_hibernate_idle_ms: i64 = 0,
     backup_interval_ms: i64 = 0,
+    zygote_pool_size: u16 = 0,
+    max_active_eggs: u16 = MAX_EGGS,
+    isolation: IsolationMode = .process,
+    pool_workers: u8 = 4,
+    pool_boot_js_path: []const u8 = "runtime/egg_pool_worker.js",
     max_heap: []const u8 = "32MB",
     worker_heap: ?[]const u8 = null,
     max_stack: []const u8 = "1MB",
@@ -95,6 +122,10 @@ pub const Config = struct {
     s3_insecure_tls: bool = false,
     node_id: []const u8 = "node-1",
     node_id_explicit: bool = false,
+    region: []const u8 = "default",
+    region_peers: [MAX_REGION_PEERS]RegionPeer = @splat(.{}),
+    region_peer_count: u8 = 0,
+    alarm_scan_interval_ms: i64 = 5_000,
     advertise_addr: ?[]const u8 = null,
     admin_token: ?[]const u8 = null,
     log_format: LogFormat = .auto,
@@ -122,6 +153,16 @@ pub const Config = struct {
     pub fn formatAdvertiseAddr(self: *const Config, out: *[128]u8) []const u8 {
         if (self.advertise_addr) |addr| return addr;
         return std.fmt.bufPrint(out, "{s}:{d}", .{ self.host, self.port }) catch "127.0.0.1:8787";
+    }
+
+    pub fn findRegionPeer(self: *const Config, region: []const u8) ?RegionPeer {
+        var i: u8 = 0;
+        while (i < self.region_peer_count) : (i += 1) {
+            if (std.mem.eql(u8, self.region_peers[i].regionSlice(), region)) {
+                return self.region_peers[i];
+            }
+        }
+        return null;
     }
 };
 
@@ -190,6 +231,14 @@ fn parseStorageOrClusterFlag(
         if (!isValidName(val, 64)) return ParseError.InvalidValue;
         cfg.node_id = val;
         cfg.node_id_explicit = true;
+    } else if (matchValueFlag(arg, args, i, "--region")) |val| {
+        if (!isValidName(val, 32)) return ParseError.InvalidValue;
+        cfg.region = val;
+    } else if (matchValueFlag(arg, args, i, "--region-peer")) |val| {
+        try parseRegionPeerFlag(cfg, val);
+    } else if (matchValueFlag(arg, args, i, "--alarm-scan-ms")) |val| {
+        cfg.alarm_scan_interval_ms = std.fmt.parseInt(i64, val, 10) catch return ParseError.InvalidValue;
+        if (cfg.alarm_scan_interval_ms < 0) return ParseError.InvalidValue;
     } else if (matchValueFlag(arg, args, i, "--advertise-addr")) |val| {
         if (val.len == 0) return ParseError.InvalidValue;
         cfg.advertise_addr = val;
@@ -198,10 +247,47 @@ fn parseStorageOrClusterFlag(
         cfg.admin_token = val;
     } else if (matchValueFlag(arg, args, i, "--log-format")) |val| {
         cfg.log_format = std.meta.stringToEnum(LogFormat, val) orelse return ParseError.InvalidValue;
+    } else if (matchValueFlag(arg, args, i, "--zygote-pool")) |val| {
+        cfg.zygote_pool_size = std.fmt.parseInt(u16, val, 10) catch return ParseError.InvalidValue;
+        if (cfg.zygote_pool_size > 32) return ParseError.InvalidValue;
+    } else if (matchValueFlag(arg, args, i, "--max-active-eggs")) |val| {
+        cfg.max_active_eggs = std.fmt.parseInt(u16, val, 10) catch return ParseError.InvalidValue;
+        if (cfg.max_active_eggs == 0 or cfg.max_active_eggs > MAX_EGGS) return ParseError.InvalidValue;
+    } else if (matchValueFlag(arg, args, i, "--isolation")) |val| {
+        cfg.isolation = std.meta.stringToEnum(IsolationMode, val) orelse return ParseError.InvalidValue;
+    } else if (matchValueFlag(arg, args, i, "--pool-workers")) |val| {
+        cfg.pool_workers = std.fmt.parseInt(u8, val, 10) catch return ParseError.InvalidValue;
+        if (cfg.pool_workers == 0 or cfg.pool_workers > 16) return ParseError.InvalidValue;
+    } else if (matchValueFlag(arg, args, i, "--pool-boot-js")) |val| {
+        if (val.len == 0) return ParseError.InvalidValue;
+        cfg.pool_boot_js_path = val;
     } else {
         return false;
     }
     return true;
+}
+
+fn parseRegionPeerFlag(cfg: *Config, val: []const u8) ParseError!void {
+    const eq = std.mem.indexOfScalar(u8, val, '=') orelse return ParseError.InvalidValue;
+    const reg = val[0..eq];
+    const addr = val[eq + 1 ..];
+    if (!isValidName(reg, 32)) return ParseError.InvalidValue;
+    if (cfg.findRegionPeer(reg) != null) return ParseError.InvalidValue;
+    if (cfg.region_peer_count >= MAX_REGION_PEERS) return ParseError.InvalidValue;
+    const colon = std.mem.lastIndexOfScalar(u8, addr, ':') orelse return ParseError.InvalidValue;
+    const host = addr[0..colon];
+    const port = std.fmt.parseInt(u16, addr[colon + 1 ..], 10) catch return ParseError.InvalidValue;
+    if (host.len == 0 or host.len > 128 or port == 0) return ParseError.InvalidValue;
+
+    var rp: RegionPeer = .{
+        .region_len = @intCast(reg.len),
+        .host_len = @intCast(host.len),
+        .port = port,
+    };
+    @memcpy(rp.region[0..reg.len], reg);
+    @memcpy(rp.host[0..host.len], host);
+    cfg.region_peers[cfg.region_peer_count] = rp;
+    cfg.region_peer_count += 1;
 }
 
 fn parseLimitOrNetFlag(
@@ -291,6 +377,9 @@ pub fn parseArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseE
         } else if (matchValueFlag(arg, args, &i, "--idle-ms")) |val| {
             cfg.idle_timeout_ms = std.fmt.parseInt(i64, val, 10) catch return ParseError.InvalidValue;
             if (cfg.idle_timeout_ms < 100) return ParseError.InvalidValue;
+        } else if (matchValueFlag(arg, args, &i, "--ws-hibernate-ms")) |val| {
+            cfg.ws_hibernate_idle_ms = std.fmt.parseInt(i64, val, 10) catch return ParseError.InvalidValue;
+            if (cfg.ws_hibernate_idle_ms < 0) return ParseError.InvalidValue;
         } else if (matchValueFlag(arg, args, &i, "--backup-ms")) |val| {
             cfg.backup_interval_ms = std.fmt.parseInt(i64, val, 10) catch return ParseError.InvalidValue;
             if (cfg.backup_interval_ms < 0) return ParseError.InvalidValue;
@@ -401,4 +490,22 @@ test "parseArgs ff 0.6.0 worker-heap, wall-timeout, and deny-net" {
 
     const bad_wall = [_][]const u8{ "eggs", "--wall-timeout", "3600001" };
     try std.testing.expectError(ParseError.InvalidValue, parseArgs(&bad_wall));
+
+    const z_args = [_][]const u8{ "eggs", "--zygote-pool", "4", "--max-active-eggs=64", "--isolation=pool", "--pool-workers=2" };
+    const zcfg = try parseArgs(&z_args);
+    try std.testing.expectEqual(@as(u16, 4), zcfg.zygote_pool_size);
+    try std.testing.expectEqual(@as(u16, 64), zcfg.max_active_eggs);
+    try std.testing.expectEqual(IsolationMode.pool, zcfg.isolation);
+    try std.testing.expectEqual(@as(u8, 2), zcfg.pool_workers);
+
+    const rp_args = [_][]const u8{ "eggs", "--region-peer", "eu-west=10.0.0.9:8787", "--alarm-scan-ms=250" };
+    const rpcfg = try parseArgs(&rp_args);
+    try std.testing.expectEqual(@as(i64, 250), rpcfg.alarm_scan_interval_ms);
+    const peer = rpcfg.findRegionPeer("eu-west") orelse return error.ExpectedPeer;
+    try std.testing.expectEqualStrings("10.0.0.9", peer.hostSlice());
+    try std.testing.expectEqual(@as(u16, 8787), peer.port);
+    try std.testing.expectEqual(@as(?RegionPeer, null), rpcfg.findRegionPeer("ap-south"));
+
+    const dup_rp = [_][]const u8{ "eggs", "--region-peer", "eu-west=10.0.0.1:8787", "--region-peer", "eu-west=10.0.0.2:8787" };
+    try std.testing.expectError(ParseError.InvalidValue, parseArgs(&dup_rp));
 }

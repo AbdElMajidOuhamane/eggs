@@ -5,6 +5,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const config = @import("../core/config.zig");
+const wal = @import("wal.zig");
+const migration = @import("../net/migration.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -18,8 +20,15 @@ pub const Endpoint = struct {
     use_tls: bool,
 };
 
+pub const LeaseRenewResult = enum {
+    ok,
+    lost_lease,
+    transient_error,
+};
+
 pub const RemoteLease = struct {
     epoch: u64,
+    expires_ms: i64 = 0,
     etag: [MAX_ETAG_LEN]u8,
     etag_len: u8,
 
@@ -32,15 +41,43 @@ pub const PeerOwner = struct {
     host: [128]u8,
     host_len: u8,
     port: u16,
+    region: [32]u8 = @splat(0),
+    region_len: u8 = 0,
 
     pub fn hostSlice(self: *const PeerOwner) []const u8 {
         return self.host[0..self.host_len];
+    }
+
+    pub fn regionSlice(self: *const PeerOwner) []const u8 {
+        return self.region[0..self.region_len];
     }
 };
 
 pub const RemoteLeaseResult = union(enum) {
     acquired: RemoteLease,
     owned_by_peer: PeerOwner,
+};
+
+pub const PullResult = struct {
+    pulled: bool = false,
+    base_epoch: u64 = 0,
+    wal_seq: u32 = 0,
+    wal_bytes: usize = 0,
+};
+
+pub const RemoteAlarmKey = struct {
+    app: [config.MAX_APP_NAME_LEN]u8 = @splat(0),
+    app_len: u8 = 0,
+    id: [config.MAX_EGG_ID_LEN]u8 = @splat(0),
+    id_len: u8 = 0,
+
+    pub fn appSlice(self: *const RemoteAlarmKey) []const u8 {
+        return self.app[0..self.app_len];
+    }
+
+    pub fn idSlice(self: *const RemoteAlarmKey) []const u8 {
+        return self.id[0..self.id_len];
+    }
 };
 
 pub const StorageError = error{
@@ -126,7 +163,12 @@ pub fn acquireRemoteLease(
     }
     if (put_res.status < 200 or put_res.status >= 300) return StorageError.HttpError;
 
-    var out: RemoteLease = .{ .epoch = next_epoch, .etag = undefined, .etag_len = put_res.etag_len };
+    var out: RemoteLease = .{
+        .epoch = next_epoch,
+        .expires_ms = wall_now_ms +| config.LEASE_TTL_MS,
+        .etag = undefined,
+        .etag_len = put_res.etag_len,
+    };
     if (put_res.etag_len > 0) @memcpy(out.etag[0..put_res.etag_len], put_res.etag[0..put_res.etag_len]);
     return .{ .acquired = out };
 }
@@ -144,8 +186,8 @@ fn formatLeasePayload(
     const expires_ms = wall_now_ms +| config.LEASE_TTL_MS;
     return std.fmt.bufPrint(
         out,
-        "{{\"epoch\":{d},\"node\":\"{s}\",\"addr\":\"{s}\",\"pid\":{d},\"acquired_ms\":{d},\"expires_ms\":{d},\"state\":\"active\"}}",
-        .{ epoch, cfg.node_id, adv_addr, owner_pid, now_ms, expires_ms },
+        "{{\"epoch\":{d},\"node\":\"{s}\",\"region\":\"{s}\",\"addr\":\"{s}\",\"pid\":{d},\"acquired_ms\":{d},\"expires_ms\":{d},\"state\":\"active\"}}",
+        .{ epoch, cfg.node_id, cfg.region, adv_addr, owner_pid, now_ms, expires_ms },
     );
 }
 
@@ -176,18 +218,23 @@ pub fn renewRemoteLease(
     etag_len: *u8,
     now_ms: i64,
     wall_now_ms: i64,
-) void {
+) LeaseRenewResult {
     var key_buf: [256]u8 = undefined;
-    const obj_path = std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/lease.json", .{ cfg.s3_bucket.?, app_name, egg_id }) catch return;
+    const obj_path = std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/lease.json", .{ cfg.s3_bucket.?, app_name, egg_id }) catch return .transient_error;
     var payload_buf: [384]u8 = undefined;
-    const payload = formatLeasePayload(&payload_buf, cfg, epoch, owner_pid, now_ms, wall_now_ms) catch return;
+    const payload = formatLeasePayload(&payload_buf, cfg, epoch, owner_pid, now_ms, wall_now_ms) catch return .transient_error;
     const if_match: ?[]const u8 = if (etag_len.* > 0) etag_buf[0..etag_len.*] else null;
-    const res = doS3Request(io, allocator, cfg, "PUT", obj_path, payload, if_match, null) catch return;
+    const res = doS3Request(io, allocator, cfg, "PUT", obj_path, payload, if_match, null) catch return .transient_error;
     defer allocator.free(res.body);
-    if (res.status >= 200 and res.status < 300 and res.etag_len > 0) {
-        @memcpy(etag_buf[0..res.etag_len], res.etag[0..res.etag_len]);
-        etag_len.* = res.etag_len;
+    if (res.status == 412 or res.status == 409) return .lost_lease;
+    if (res.status >= 200 and res.status < 300) {
+        if (res.etag_len > 0) {
+            @memcpy(etag_buf[0..res.etag_len], res.etag[0..res.etag_len]);
+            etag_len.* = res.etag_len;
+        }
+        return .ok;
     }
+    return .transient_error;
 }
 
 pub fn releaseRemoteLease(
@@ -230,7 +277,7 @@ pub fn pullSnapshot(
     app_name: []const u8,
     egg_id: []const u8,
     local_db_path: []const u8,
-) !bool {
+) !PullResult {
     var key_buf: [256]u8 = undefined;
     const obj_path = try std.fmt.bufPrint(
         &key_buf,
@@ -241,11 +288,13 @@ pub fn pullSnapshot(
     const res = try doS3Request(io, allocator, cfg, "GET", obj_path, "", null, null);
     defer allocator.free(res.body);
 
-    if (res.status == 404) return false;
+    if (res.status == 404) return .{};
     if (res.status < 200 or res.status >= 300) return StorageError.HttpError;
     if (res.body.len < 100 or !std.mem.eql(u8, res.body[0..16], "SQLite format 3\x00")) {
         return StorageError.HttpError;
     }
+
+    wal.removeLocalWalFiles(io, local_db_path);
 
     var tmp_buf: [config.MAX_PATH_BYTES]u8 = undefined;
     const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{local_db_path});
@@ -256,7 +305,118 @@ pub fn pullSnapshot(
         try f.writeStreamingAll(io, res.body);
     }
     try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), local_db_path, io);
-    return true;
+    const tail = pullWalTail(io, allocator, cfg, app_name, egg_id, local_db_path);
+    return .{
+        .pulled = true,
+        .base_epoch = tail.base_epoch,
+        .wal_seq = tail.wal_seq,
+        .wal_bytes = tail.wal_bytes,
+    };
+}
+
+pub fn formatWalSegmentPath(
+    out: []u8,
+    bucket: []const u8,
+    app_name: []const u8,
+    egg_id: []const u8,
+    base_epoch: u64,
+    seq: u32,
+) error{NoSpaceLeft}![]const u8 {
+    assert(base_epoch > 0);
+    assert(seq > 0);
+    return std.fmt.bufPrint(out, "/{s}/eggs/{s}/{s}/wal/{d}/{d}.wal", .{ bucket, app_name, egg_id, base_epoch, seq });
+}
+
+pub fn pushWalSegment(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    app_name: []const u8,
+    egg_id: []const u8,
+    base_epoch: u64,
+    seq: u32,
+    seg_bytes: []const u8,
+) !void {
+    assert(base_epoch > 0);
+    assert(seq > 0);
+    var key_buf: [256]u8 = undefined;
+    const obj_path = try formatWalSegmentPath(&key_buf, cfg.s3_bucket.?, app_name, egg_id, base_epoch, seq);
+    const res = try doS3Request(io, allocator, cfg, "PUT", obj_path, seg_bytes, null, "*");
+    defer allocator.free(res.body);
+    if (res.status == 412 or res.status == 409) return StorageError.LeaseConflict;
+    if (res.status < 200 or res.status >= 300) return StorageError.HttpError;
+}
+
+pub fn pushManifest(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    app_name: []const u8,
+    egg_id: []const u8,
+    manifest: wal.WalManifest,
+) !void {
+    var key_buf: [256]u8 = undefined;
+    const obj_path = try std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/manifest.json", .{ cfg.s3_bucket.?, app_name, egg_id });
+    var mbuf: [128]u8 = undefined;
+    const body = try wal.formatManifest(&mbuf, manifest);
+    const res = try doS3Request(io, allocator, cfg, "PUT", obj_path, body, null, null);
+    defer allocator.free(res.body);
+    if (res.status < 200 or res.status >= 300) return StorageError.HttpError;
+}
+
+const WalTailResult = struct {
+    base_epoch: u64 = 0,
+    wal_seq: u32 = 0,
+    wal_bytes: usize = 0,
+};
+
+fn pullWalTail(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    app_name: []const u8,
+    egg_id: []const u8,
+    local_db_path: []const u8,
+) WalTailResult {
+    var key_buf: [256]u8 = undefined;
+    const mpath = std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/manifest.json", .{ cfg.s3_bucket.?, app_name, egg_id }) catch return .{};
+    const mres = doS3Request(io, allocator, cfg, "GET", mpath, "", null, null) catch return .{};
+    defer allocator.free(mres.body);
+    if (mres.status != 200) return .{};
+
+    const m = wal.parseManifest(mres.body) catch return .{};
+    if (m.base_epoch == 0 or m.wal_seq == 0) return .{ .base_epoch = m.base_epoch };
+
+    const max_seq = @min(m.wal_seq, 1024);
+    var seq: u32 = 1;
+    while (seq <= max_seq) : (seq += 1) {
+        const wpath = formatWalSegmentPath(&key_buf, cfg.s3_bucket.?, app_name, egg_id, m.base_epoch, seq) catch {
+            wal.removeLocalWalFiles(io, local_db_path);
+            return .{ .base_epoch = m.base_epoch };
+        };
+        const wres = doS3Request(io, allocator, cfg, "GET", wpath, "", null, null) catch {
+            wal.removeLocalWalFiles(io, local_db_path);
+            return .{ .base_epoch = m.base_epoch };
+        };
+        defer allocator.free(wres.body);
+        if (wres.status != 200 or wres.body.len == 0) {
+            wal.removeLocalWalFiles(io, local_db_path);
+            return .{ .base_epoch = m.base_epoch };
+        }
+        wal.writeWalSegment(io, local_db_path, wres.body, seq == 1) catch {
+            wal.removeLocalWalFiles(io, local_db_path);
+            return .{ .base_epoch = m.base_epoch };
+        };
+    }
+    const valid_bytes = wal.validateLocalWal(io, allocator, local_db_path) orelse {
+        wal.removeLocalWalFiles(io, local_db_path);
+        return .{ .base_epoch = m.base_epoch };
+    };
+    return .{
+        .base_epoch = m.base_epoch,
+        .wal_seq = max_seq,
+        .wal_bytes = valid_bytes,
+    };
 }
 
 pub fn pushSnapshot(
@@ -266,6 +426,7 @@ pub fn pushSnapshot(
     app_name: []const u8,
     egg_id: []const u8,
     local_db_path: []const u8,
+    snapshot_epoch: u64,
 ) !void {
     const f = std.Io.Dir.cwd().openFile(io, local_db_path, .{}) catch return;
     defer f.close(io);
@@ -295,6 +456,16 @@ pub fn pushSnapshot(
     const res = try doS3Request(io, allocator, cfg, "PUT", obj_path, bytes[0..total], null, null);
     defer allocator.free(res.body);
     if (res.status < 200 or res.status >= 300) return StorageError.HttpError;
+
+    // Reset manifest so subsequent pulls cannot replay WAL segments from an older epoch.
+    if (snapshot_epoch > 0) {
+        pushManifest(io, allocator, cfg, app_name, egg_id, .{
+            .base_epoch = snapshot_epoch,
+            .wal_seq = 0,
+            .frame_count = 0,
+            .page_size = 0,
+        }) catch {};
+    }
 }
 
 const S3Response = struct {
@@ -498,7 +669,128 @@ pub fn checkPeerOwner(json: []const u8, self_node_id: []const u8, wall_now_ms: i
     const node = parseLeaseJsonStr(json, "node") orelse return null;
     if (std.mem.eql(u8, node, self_node_id)) return null;
     const addr = parseLeaseJsonStr(json, "addr") orelse return null;
-    return parseHostPort(addr);
+    var peer = parseHostPort(addr) orelse return null;
+    if (parseLeaseJsonStr(json, "region")) |reg| {
+        const rlen = @min(reg.len, peer.region.len);
+        @memcpy(peer.region[0..rlen], reg[0..rlen]);
+        peer.region_len = @intCast(rlen);
+    }
+    return peer;
+}
+
+pub fn pushRemoteAlarm(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    app_name: []const u8,
+    egg_id: []const u8,
+    fire_at_ms: i64,
+) !void {
+    var key_buf: [256]u8 = undefined;
+    const obj_path = try std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/alarm.json", .{ cfg.s3_bucket.?, app_name, egg_id });
+    var body_buf: [256]u8 = undefined;
+    const body = try migration.formatAlarmJson(&body_buf, app_name, egg_id, fire_at_ms, cfg.region);
+    const res = try doS3Request(io, allocator, cfg, "PUT", obj_path, body, null, null);
+    defer allocator.free(res.body);
+    if (res.status < 200 or res.status >= 300) return StorageError.HttpError;
+}
+
+pub fn pullRemoteAlarm(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    app_name: []const u8,
+    egg_id: []const u8,
+) ?i64 {
+    var key_buf: [256]u8 = undefined;
+    const obj_path = std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/alarm.json", .{ cfg.s3_bucket.?, app_name, egg_id }) catch return null;
+    const res = doS3Request(io, allocator, cfg, "GET", obj_path, "", null, null) catch return null;
+    defer allocator.free(res.body);
+    if (res.status != 200) return null;
+    const parsed = migration.parseAlarmJson(res.body) orelse return null;
+    return parsed.fire_at_ms;
+}
+
+pub fn lookupPeerOwner(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    app_name: []const u8,
+    egg_id: []const u8,
+    wall_now_ms: i64,
+) ?PeerOwner {
+    var key_buf: [256]u8 = undefined;
+    const obj_path = std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/lease.json", .{ cfg.s3_bucket.?, app_name, egg_id }) catch return null;
+    const res = doS3Request(io, allocator, cfg, "GET", obj_path, "", null, null) catch return null;
+    defer allocator.free(res.body);
+    if (res.status != 200) return null;
+    return checkPeerOwner(res.body, cfg.node_id, wall_now_ms);
+}
+
+pub fn parseListAlarmKeys(xml: []const u8, out: []RemoteAlarmKey) usize {
+    const open_tag = "<Key>";
+    const close_tag = "</Key>";
+    const prefix = "eggs/";
+    const suffix = "/alarm.json";
+    const max_iters: usize = 1024;
+
+    var count: usize = 0;
+    var pos: usize = 0;
+    var iters: usize = 0;
+    while (count < out.len and pos < xml.len and iters < max_iters) : (iters += 1) {
+        const open_rel = std.mem.indexOf(u8, xml[pos..], open_tag) orelse break;
+        const k_start = pos + open_rel + open_tag.len;
+        const close_rel = std.mem.indexOf(u8, xml[k_start..], close_tag) orelse break;
+        const key = xml[k_start .. k_start + close_rel];
+        pos = k_start + close_rel + close_tag.len;
+
+        if (!std.mem.startsWith(u8, key, prefix) or !std.mem.endsWith(u8, key, suffix)) continue;
+        if (key.len <= prefix.len + suffix.len) continue;
+        const mid = key[prefix.len .. key.len - suffix.len];
+        const slash = std.mem.indexOfScalar(u8, mid, '/') orelse continue;
+        const app = mid[0..slash];
+        const id = mid[slash + 1 ..];
+        if (!config.isValidName(app, config.MAX_APP_NAME_LEN)) continue;
+        if (!config.isValidName(id, config.MAX_EGG_ID_LEN)) continue;
+
+        var entry: RemoteAlarmKey = .{
+            .app_len = @intCast(app.len),
+            .id_len = @intCast(id.len),
+        };
+        @memcpy(entry.app[0..app.len], app);
+        @memcpy(entry.id[0..id.len], id);
+        out[count] = entry;
+        count += 1;
+    }
+    return count;
+}
+
+pub fn listRemoteAlarmKeys(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    out: []RemoteAlarmKey,
+) usize {
+    if (out.len == 0) return 0;
+    var path_buf: [256]u8 = undefined;
+    const obj_path = std.fmt.bufPrint(&path_buf, "/{s}?list-type=2&prefix=eggs%2F", .{cfg.s3_bucket.?}) catch return 0;
+    const res = doS3Request(io, allocator, cfg, "GET", obj_path, "", null, null) catch return 0;
+    defer allocator.free(res.body);
+    if (res.status != 200) return 0;
+    return parseListAlarmKeys(res.body, out);
+}
+
+pub fn deleteRemoteAlarm(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    app_name: []const u8,
+    egg_id: []const u8,
+) void {
+    var key_buf: [256]u8 = undefined;
+    const obj_path = std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/alarm.json", .{ cfg.s3_bucket.?, app_name, egg_id }) catch return;
+    const res = doS3Request(io, allocator, cfg, "DELETE", obj_path, "", null, null) catch return;
+    allocator.free(res.body);
 }
 
 fn parseLeaseJsonInt(json: []const u8, field: []const u8) i64 {
@@ -539,7 +831,7 @@ pub fn parseLeaseJsonStr(json: []const u8, field: []const u8) ?[]const u8 {
 pub fn signSigV4(
     out: []u8,
     method: []const u8,
-    canonical_uri: []const u8,
+    request_path: []const u8,
     host_hdr: []const u8,
     amz_date: []const u8,
     payload_hash_hex: []const u8,
@@ -550,11 +842,15 @@ pub fn signSigV4(
     assert(amz_date.len >= 8);
     const date_stamp = amz_date[0..8];
 
+    const qmark = std.mem.indexOfScalar(u8, request_path, '?');
+    const canonical_uri = if (qmark) |q| request_path[0..q] else request_path;
+    const canonical_query = if (qmark) |q| request_path[q + 1 ..] else "";
+
     var canon_buf: [1024]u8 = undefined;
     const canon_req = try std.fmt.bufPrint(
         &canon_buf,
-        "{s}\n{s}\n\nhost:{s}\nx-amz-content-sha256:{s}\nx-amz-date:{s}\n\nhost;x-amz-content-sha256;x-amz-date\n{s}",
-        .{ method, canonical_uri, host_hdr, payload_hash_hex, amz_date, payload_hash_hex },
+        "{s}\n{s}\n{s}\nhost:{s}\nx-amz-content-sha256:{s}\nx-amz-date:{s}\n\nhost;x-amz-content-sha256;x-amz-date\n{s}",
+        .{ method, canonical_uri, canonical_query, host_hdr, payload_hash_hex, amz_date, payload_hash_hex },
     );
 
     var canon_hash_hex: [64]u8 = undefined;
@@ -660,4 +956,33 @@ test "parseEndpoint http and https, and checkPeerOwner" {
     try std.testing.expectEqualStrings("127.0.0.1", peer.hostSlice());
     try std.testing.expectEqual(@as(u16, 18787), peer.port);
     try std.testing.expectEqual(@as(?PeerOwner, null), checkPeerOwner(json, "node-2", 5000));
+}
+
+test "wal epoch key formatting, list alarm xml parser, and sigv4 query signing" {
+    var kbuf: [256]u8 = undefined;
+    const wk = try formatWalSegmentPath(&kbuf, "bucket", "default", "alpha", 7, 3);
+    try std.testing.expectEqualStrings("/bucket/eggs/default/alpha/wal/7/3.wal", wk);
+
+    const xml =
+        "<ListBucketResult>" ++
+        "<Contents><Key>eggs/default/a1/egg.db</Key></Contents>" ++
+        "<Contents><Key>eggs/default/a1/alarm.json</Key></Contents>" ++
+        "<Contents><Key>eggs/chat/room-9/alarm.json</Key></Contents>" ++
+        "<Contents><Key>eggs/bad..app/x/alarm.json</Key></Contents>" ++
+        "<Contents><Key>eggs/default/a1/extra/alarm.json</Key></Contents>" ++
+        "</ListBucketResult>";
+    var out: [4]RemoteAlarmKey = undefined;
+    const n = parseListAlarmKeys(xml, &out);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqualStrings("default", out[0].appSlice());
+    try std.testing.expectEqualStrings("a1", out[0].idSlice());
+    try std.testing.expectEqualStrings("chat", out[1].appSlice());
+    try std.testing.expectEqualStrings("room-9", out[1].idSlice());
+
+    var sig_a: [512]u8 = undefined;
+    var sig_b: [512]u8 = undefined;
+    const hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const s1 = try signSigV4(&sig_a, "GET", "/bucket?list-type=2&prefix=eggs%2F", "127.0.0.1:9000", "20261227T000000Z", hash, "us-east-1", "ak", "sk");
+    const s2 = try signSigV4(&sig_b, "GET", "/bucket", "127.0.0.1:9000", "20261227T000000Z", hash, "us-east-1", "ak", "sk");
+    try std.testing.expect(!std.mem.eql(u8, s1, s2));
 }

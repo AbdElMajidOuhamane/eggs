@@ -10,11 +10,16 @@ const fuzz = @import("testing/fuzz.zig");
 
 const Fuzzers = .{
     .http = @import("net/http_fuzz.zig"),
+    .ws_sse = @import("net/ws_sse_fuzz.zig"),
+    .migration = @import("net/migration_fuzz.zig"),
     .config = @import("core/config_fuzz.zig"),
     .pool = @import("core/pool_fuzz.zig"),
     .alarm = @import("lifecycle/alarm_fuzz.zig"),
     .egg_table = @import("lifecycle/egg_table_fuzz.zig"),
+    .zygote = @import("lifecycle/zygote_fuzz.zig"),
+    .worker_pool = @import("lifecycle/worker_pool_fuzz.zig"),
     .s3 = @import("storage/s3_fuzz.zig"),
+    .wal = @import("storage/wal_fuzz.zig"),
     // Canary intentionally fails to verify fuzzer error propagation.
     .canary = {},
     // Run all targets as a quick smoke test.

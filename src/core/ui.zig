@@ -115,9 +115,20 @@ pub fn formatBanner(
     }
     w.str(" · s3 ");
     w.str(if (cfg.s3Enabled()) "on" else "off");
+    if (cfg.isolation == .pool) {
+        w.fmt(" · pool {d}", .{cfg.pool_workers});
+    } else if (cfg.zygote_pool_size > 0) {
+        w.fmt(" · zygotes {d}", .{cfg.zygote_pool_size});
+    }
     w.str(")");
     if (color) w.str(ansi_reset);
     w.str("\n");
+
+    if (cfg.isolation == .pool or cfg.zygote_pool_size > 0) {
+        w.styled(color, ansi_dim, "  scope    ");
+        w.styled(color, ansi_yellow, "per-app eggs directory");
+        w.str("\n");
+    }
 
     w.styled(color, ansi_dim, "  auth     ");
     if (cfg.admin_token != null) {
@@ -245,6 +256,11 @@ pub fn printUsage(color: bool) void {
             "  --ff-bin <path>           Path to Fairyfly binary (default: ff)\n\n" ++
             "{s}Lifecycle & Limits:{s}\n" ++
             "  --idle-ms <ms>            Idle hibernation timeout in ms (default: 30000)\n" ++
+            "  --ws-hibernate-ms <ms>    Hibernate idle WS/SSE eggs after ms (default: 0 = off)\n" ++
+            "  --zygote-pool <n>         Pre-warmed standby ff zygotes per app (default: 0, max: 32)\n" ++
+            "  --max-active-eggs <n>     Max active eggs before LRU eviction (default: 128)\n" ++
+            "  --isolation <mode>        process (default) or pool (multiplexed workers)\n" ++
+            "  --pool-workers <n>        Workers per app in pool mode (default: 4, max: 16)\n" ++
             "  --backup-ms <ms>          Periodic S3 WAL backup interval (default: 0 = hibernate-only)\n" ++
             "  --max-heap <size>         Per-egg QuickJS heap cap (default: 32MB)\n" ++
             "  --worker-heap <size>      Per-egg worker QuickJS heap cap (default: ff default)\n" ++
@@ -261,6 +277,9 @@ pub fn printUsage(color: bool) void {
             "  --no-sandbox              Disable Linux --simple-sandbox\n\n" ++
             "{s}Cluster, Storage & Logging:{s}\n" ++
             "  --node-id <id>            Node identifier for lease ownership (default: node-1)\n" ++
+            "  --region <name>           Region label for affinity & migration (default: default)\n" ++
+            "  --region-peer <r=h:p>     Peer address for region affinity routing (repeatable, max 16)\n" ++
+            "  --alarm-scan-ms <ms>      S3 remote alarm scan interval (default: 5000, 0 = off)\n" ++
             "  --advertise-addr <h:p>    Peer-reachable host:port for cross-node forwarding\n" ++
             "  --s3-endpoint <url>       S3/R2 endpoint URL (http:// or https://)\n" ++
             "  --s3-bucket <name>        S3/R2 bucket for snapshots & conditional leases\n" ++

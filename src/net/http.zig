@@ -23,6 +23,11 @@ pub const Route = union(enum) {
         app_name: []const u8,
         id: []const u8,
     },
+    migrate: struct {
+        app_name: []const u8,
+        id: []const u8,
+        query: []const u8,
+    },
     egg: struct {
         app_name: []const u8,
         id: []const u8,
@@ -38,13 +43,16 @@ pub const ParsedRequest = struct {
     content_length: usize,
     body_in_head: usize,
     keep_alive: bool,
-    is_websocket: bool,
+    is_websocket: bool = false,
+    wants_sse: bool = false,
+    ws_key: ?[]const u8 = null,
     forwarded: bool,
     has_origin: bool = false,
     cross_site_fetch: bool = false,
     auth_bearer: ?[]const u8,
     egg_id_header: ?[]const u8,
     egg_app_header: ?[]const u8,
+    region_hint: ?[]const u8 = null,
     route: Route,
 };
 
@@ -54,6 +62,106 @@ pub const ParseResult = union(enum) {
     payload_too_large,
     ok: ParsedRequest,
 };
+
+pub const ParsedResponseHead = struct {
+    status_code: u16,
+    header_end: usize,
+    content_length: ?usize,
+    chunked: bool,
+    connection_close: bool,
+    is_sse: bool,
+};
+
+pub const ResponseHeadResult = union(enum) {
+    incomplete,
+    invalid,
+    ok: ParsedResponseHead,
+};
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn hasConnectionToken(value: []const u8, token: []const u8) bool {
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |part| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, part, " \t"), token)) return true;
+    }
+    return false;
+}
+
+pub fn parseResponseHead(buf: []const u8, is_head_request: bool) ResponseHeadResult {
+    const header_sep = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return .incomplete;
+    const header_end = header_sep + 4;
+    const head = buf[0..header_sep];
+
+    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
+    const status_line = head[0..line_end];
+    if (!std.mem.startsWith(u8, status_line, "HTTP/1.")) return .invalid;
+    const sp1 = std.mem.indexOfScalar(u8, status_line, ' ') orelse return .invalid;
+    const after_sp1 = status_line[sp1 + 1 ..];
+    const sp2 = std.mem.indexOfScalar(u8, after_sp1, ' ') orelse after_sp1.len;
+    if (sp2 != 3) return .invalid;
+    const status_code = std.fmt.parseInt(u16, after_sp1[0..3], 10) catch return .invalid;
+    if (status_code < 100 or status_code > 599) return .invalid;
+
+    var content_length: ?usize = null;
+    var seen_cl = false;
+    var chunked = false;
+    var connection_close = std.mem.startsWith(u8, status_line, "HTTP/1.0");
+    var is_sse = false;
+
+    var pos: usize = if (line_end < head.len) line_end + 2 else head.len;
+    while (pos < head.len) {
+        const next_rel = std.mem.indexOf(u8, head[pos..], "\r\n");
+        const line = if (next_rel) |rel| head[pos .. pos + rel] else head[pos..];
+        pos += if (next_rel) |rel| rel + 2 else head.len - pos;
+
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return .invalid;
+        const name = line[0..colon];
+        if (!isValidHeaderName(name)) return .invalid;
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (!isValidHeaderValue(value)) return .invalid;
+
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            if (seen_cl) return .invalid;
+            seen_cl = true;
+            content_length = std.fmt.parseInt(usize, value, 10) catch return .invalid;
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            if (value.len > 0) chunked = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+            if (hasConnectionToken(value, "close")) {
+                connection_close = true;
+            } else if (hasConnectionToken(value, "keep-alive")) {
+                connection_close = false;
+            }
+        } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+            if (containsIgnoreCase(value, "text/event-stream")) is_sse = true;
+        }
+    }
+
+    if (chunked) {
+        content_length = null;
+    } else if (is_head_request or (status_code >= 100 and status_code < 200) or status_code == 204 or status_code == 304) {
+        content_length = 0;
+    }
+
+    assert(header_end <= buf.len);
+    assert(!chunked or content_length == null);
+    return .{ .ok = .{
+        .status_code = status_code,
+        .header_end = header_end,
+        .content_length = content_length,
+        .chunked = chunked,
+        .connection_close = connection_close,
+        .is_sse = is_sse,
+    } };
+}
 
 pub fn isValidEggId(id: []const u8) bool {
     return config.isValidName(id, config.MAX_EGG_ID_LEN);
@@ -68,12 +176,15 @@ const HeaderState = struct {
     seen_content_length: bool = false,
     keep_alive: bool,
     is_websocket: bool = false,
+    wants_sse: bool = false,
+    ws_key: ?[]const u8 = null,
     forwarded: bool = false,
     has_origin: bool = false,
     cross_site_fetch: bool = false,
     auth_bearer: ?[]const u8 = null,
     egg_id_header: ?[]const u8 = null,
     egg_app_header: ?[]const u8 = null,
+    region_hint: ?[]const u8 = null,
 };
 
 fn isValidHeaderName(name: []const u8) bool {
@@ -121,6 +232,10 @@ fn parseHeaderLine(line: []const u8, st: *HeaderState) bool {
         }
     } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
         if (std.ascii.eqlIgnoreCase(value, "websocket")) st.is_websocket = true;
+    } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
+        if (value.len > 0) st.ws_key = value;
+    } else if (std.ascii.eqlIgnoreCase(name, "accept")) {
+        if (std.mem.indexOf(u8, value, "text/event-stream") != null) st.wants_sse = true;
     } else if (std.ascii.eqlIgnoreCase(name, "x-eggs-forwarded")) {
         if (std.mem.eql(u8, value, "1")) st.forwarded = true;
     } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
@@ -135,6 +250,8 @@ fn parseHeaderLine(line: []const u8, st: *HeaderState) bool {
         st.egg_id_header = value;
     } else if (std.ascii.eqlIgnoreCase(name, "x-egg-app")) {
         st.egg_app_header = value;
+    } else if (std.ascii.eqlIgnoreCase(name, "x-egg-region")) {
+        st.region_hint = value;
     } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
         return false;
     }
@@ -175,7 +292,7 @@ pub fn parseRequest(buf: []const u8) ParseResult {
     const route = matchRoute(method, target, st.egg_id_header, st.egg_app_header);
 
     switch (route) {
-        .health, .stats, .metrics, .list, .deploy, .hibernate, .alarm_set, .alarm_cancel, .not_found => {
+        .health, .stats, .metrics, .list, .deploy, .hibernate, .alarm_set, .alarm_cancel, .migrate, .not_found => {
             if (avail_body < st.content_length) return .incomplete;
         },
         .egg => {},
@@ -189,12 +306,15 @@ pub fn parseRequest(buf: []const u8) ParseResult {
         .body_in_head = body_in_head,
         .keep_alive = st.keep_alive,
         .is_websocket = st.is_websocket,
+        .wants_sse = st.wants_sse,
+        .ws_key = st.ws_key,
         .forwarded = st.forwarded,
         .has_origin = st.has_origin,
         .cross_site_fetch = st.cross_site_fetch,
         .auth_bearer = st.auth_bearer,
         .egg_id_header = st.egg_id_header,
         .egg_app_header = st.egg_app_header,
+        .region_hint = st.region_hint,
         .route = route,
     } };
 }
@@ -212,6 +332,12 @@ fn matchControlRoute(method: []const u8, path: []const u8, query: []const u8) ?R
     if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, path, hib_prefix)) {
         const id = path[hib_prefix.len..];
         return if (isValidEggId(id)) .{ .hibernate = .{ .app_name = "default", .id = id } } else .not_found;
+    }
+
+    const mig_prefix = "/_eggs/migrate/";
+    if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, path, mig_prefix)) {
+        const id = path[mig_prefix.len..];
+        return if (isValidEggId(id)) .{ .migrate = .{ .app_name = "default", .id = id, .query = query } } else .not_found;
     }
 
     const alarm_prefix = "/_eggs/alarm/";
@@ -234,6 +360,10 @@ fn matchControlRoute(method: []const u8, path: []const u8, query: []const u8) ?R
     if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, rem, "hibernate/")) {
         const id = rem["hibernate/".len..];
         return if (isValidEggId(id)) .{ .hibernate = .{ .app_name = app_name, .id = id } } else .not_found;
+    }
+    if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, rem, "migrate/")) {
+        const id = rem["migrate/".len..];
+        return if (isValidEggId(id)) .{ .migrate = .{ .app_name = app_name, .id = id, .query = query } } else .not_found;
     }
     if (std.mem.startsWith(u8, rem, "alarm/")) {
         const id = rem["alarm/".len..];
@@ -320,11 +450,43 @@ pub fn buildForwardRequest(
     req: ParsedRequest,
     raw_buf: []const u8,
 ) error{BufferTooSmall}!usize {
+    return buildForwardRequestMode(out, req, raw_buf, false);
+}
+
+pub fn buildForwardRequestMode(
+    out: []u8,
+    req: ParsedRequest,
+    raw_buf: []const u8,
+    upstream_keep_alive: bool,
+) error{BufferTooSmall}!usize {
     const egg_route = switch (req.route) {
         .egg => |e| e,
         else => unreachable,
     };
-    return buildRewriteRequest(out, req, raw_buf, egg_route.forward_path, egg_route.id, false);
+    return buildRewriteRequest(out, req, raw_buf, egg_route.forward_path, egg_route.id, null, false, upstream_keep_alive);
+}
+
+pub fn buildPoolForwardRequest(
+    out: []u8,
+    req: ParsedRequest,
+    raw_buf: []const u8,
+    egg_dir_abs: []const u8,
+) error{BufferTooSmall}!usize {
+    return buildPoolForwardRequestMode(out, req, raw_buf, egg_dir_abs, false);
+}
+
+pub fn buildPoolForwardRequestMode(
+    out: []u8,
+    req: ParsedRequest,
+    raw_buf: []const u8,
+    egg_dir_abs: []const u8,
+    upstream_keep_alive: bool,
+) error{BufferTooSmall}!usize {
+    const egg_route = switch (req.route) {
+        .egg => |e| e,
+        else => unreachable,
+    };
+    return buildRewriteRequest(out, req, raw_buf, egg_route.forward_path, egg_route.id, egg_dir_abs, false, upstream_keep_alive);
 }
 
 pub fn buildPeerForwardRequest(
@@ -332,7 +494,7 @@ pub fn buildPeerForwardRequest(
     req: ParsedRequest,
     raw_buf: []const u8,
 ) error{BufferTooSmall}!usize {
-    return buildRewriteRequest(out, req, raw_buf, req.target, null, true);
+    return buildRewriteRequest(out, req, raw_buf, req.target, null, null, true, false);
 }
 
 fn appendForwardHeaders(
@@ -354,6 +516,7 @@ fn appendForwardHeaders(
         if (std.ascii.eqlIgnoreCase(name, "x-eggs-forwarded")) continue;
         if (std.ascii.eqlIgnoreCase(name, "x-eggs-internal-token")) continue;
         if (strip_egg_id and std.ascii.eqlIgnoreCase(name, "x-egg-id")) continue;
+        if (strip_egg_id and std.ascii.eqlIgnoreCase(name, "x-egg-dir")) continue;
 
         if (pos.* + line.len + 2 > out.len) return error.BufferTooSmall;
         @memcpy(out[pos.* .. pos.* + line.len], line);
@@ -370,7 +533,9 @@ fn buildRewriteRequest(
     raw_buf: []const u8,
     new_target: []const u8,
     egg_id: ?[]const u8,
+    egg_dir_abs: ?[]const u8,
     add_forwarded_hdr: bool,
+    upstream_keep_alive: bool,
 ) error{BufferTooSmall}!usize {
     var pos: usize = 0;
     const slash_prefix: []const u8 = if (new_target.len > 0 and new_target[0] == '?') "/" else "";
@@ -390,6 +555,11 @@ fn buildRewriteRequest(
             return error.BufferTooSmall;
         pos += hdr.len;
     }
+    if (egg_dir_abs) |dir| {
+        const dhdr = std.fmt.bufPrint(out[pos..], "X-Egg-Dir: {s}\r\n", .{dir}) catch
+            return error.BufferTooSmall;
+        pos += dhdr.len;
+    }
 
     if (add_forwarded_hdr) {
         const fwd_hdr = "X-Eggs-Forwarded: 1\r\n";
@@ -399,7 +569,7 @@ fn buildRewriteRequest(
     }
 
     if (!req.is_websocket) {
-        const conn_hdr = "Connection: close\r\n";
+        const conn_hdr = if (upstream_keep_alive) "Connection: keep-alive\r\n" else "Connection: close\r\n";
         if (pos + conn_hdr.len > out.len) return error.BufferTooSmall;
         @memcpy(out[pos .. pos + conn_hdr.len], conn_hdr);
         pos += conn_hdr.len;
@@ -458,8 +628,9 @@ pub fn writeTextResponseConn(
 
 pub const CONNECTION_CLOSE_HDR = "Connection: close\r\n";
 
-/// Ensures `Connection: close` is present in an HTTP/1.1 response head in `buf[0..len]`.
-/// Returns the updated length (unchanged if already present, no header boundary, or insufficient headroom).
+/// Ensures `Connection: close` is set in an HTTP/1.1 response head in `buf[0..len]`.
+/// Rewrites an existing non-`close` `Connection:` header in place, or inserts one when
+/// missing and buffer headroom permits. Returns the updated length.
 pub fn injectConnectionClose(buf: []u8, len: usize) usize {
     assert(len <= buf.len);
     const inject = CONNECTION_CLOSE_HDR;
@@ -471,7 +642,28 @@ pub fn injectConnectionClose(buf: []u8, len: usize) usize {
         if (line_start >= head.len) break;
         const rest = head[line_start..];
         if (rest.len >= "connection:".len and std.ascii.eqlIgnoreCase(rest[0.."connection:".len], "connection:")) {
-            return len;
+            const line_rel_end = std.mem.indexOf(u8, rest, "\r\n") orelse return len;
+            const line_end = line_start + line_rel_end + 2;
+            const old_len = line_end - line_start;
+            const val = std.mem.trim(u8, rest["connection:".len..line_rel_end], " \t");
+            if (std.ascii.eqlIgnoreCase(val, "close")) return len;
+            if (inject.len <= old_len) {
+                const shrink = old_len - inject.len;
+                @memcpy(buf[line_start .. line_start + inject.len], inject);
+                if (shrink > 0) {
+                    std.mem.copyForwards(u8, buf[line_start + inject.len .. len - shrink], buf[line_end..len]);
+                }
+                const new_len = len - shrink;
+                assert(new_len <= buf.len);
+                return new_len;
+            }
+            const grow = inject.len - old_len;
+            if (len + grow > buf.len) return len;
+            std.mem.copyBackwards(u8, buf[line_end + grow .. len + grow], buf[line_end..len]);
+            @memcpy(buf[line_start .. line_start + inject.len], inject);
+            const new_len = len + grow;
+            assert(new_len <= buf.len);
+            return new_len;
         }
         pos = line_start;
     }
@@ -484,7 +676,7 @@ pub fn injectConnectionClose(buf: []u8, len: usize) usize {
     return new_len;
 }
 
-test "injectConnectionClose inserts header only when missing and headroom permits" {
+test "injectConnectionClose inserts or rewrites header idempotently" {
     var buf: [128]u8 = undefined;
     const raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
     @memcpy(buf[0..raw.len], raw);
@@ -494,13 +686,29 @@ test "injectConnectionClose inserts header only when missing and headroom permit
         buf[0..n1],
     );
 
-    // Already present (case-insensitive): unchanged.
-    const with_conn = "HTTP/1.1 200 OK\r\nconnection: keep-alive\r\n\r\n{}";
-    @memcpy(buf[0..with_conn.len], with_conn);
-    const n2 = injectConnectionClose(&buf, with_conn.len);
-    try std.testing.expectEqual(with_conn.len, n2);
+    // Already Connection: close (case-insensitive): unchanged.
+    const with_close = "HTTP/1.1 200 OK\r\nconnection: CLOSE\r\n\r\n{}";
+    @memcpy(buf[0..with_close.len], with_close);
+    try std.testing.expectEqual(with_close.len, injectConnectionClose(&buf, with_close.len));
 
-    // Insufficient headroom: unchanged.
+    // Existing connection: keep-alive is rewritten in place (shrinks by 5 bytes).
+    const with_ka = "HTTP/1.1 200 OK\r\nconnection: keep-alive\r\n\r\n{}";
+    @memcpy(buf[0..with_ka.len], with_ka);
+    const n2 = injectConnectionClose(&buf, with_ka.len);
+    try std.testing.expectEqual(with_ka.len - 5, n2);
+    try std.testing.expectEqualStrings("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", buf[0..n2]);
+    try std.testing.expectEqual(n2, injectConnectionClose(&buf, n2));
+
+    // Existing short Connection: x grows when headroom permits, unchanged when tight.
+    const with_short = "HTTP/1.1 200 OK\r\nConnection: x\r\n\r\n{}";
+    @memcpy(buf[0..with_short.len], with_short);
+    const n3 = injectConnectionClose(&buf, with_short.len);
+    try std.testing.expectEqualStrings("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", buf[0..n3]);
+    var tight_short: [with_short.len]u8 = undefined;
+    @memcpy(&tight_short, with_short);
+    try std.testing.expectEqual(with_short.len, injectConnectionClose(&tight_short, with_short.len));
+
+    // Insufficient headroom on insert: unchanged.
     var tight: [raw.len]u8 = undefined;
     @memcpy(&tight, raw);
     try std.testing.expectEqual(raw.len, injectConnectionClose(&tight, raw.len));
@@ -534,4 +742,61 @@ test "parseRequest metrics, deploy, forwarded, and peer forward" {
         },
         else => return error.ExpectedOk,
     }
+}
+
+test "parseResponseHead framing, keep-alive, chunked, SSE, and errors" {
+    const r1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}";
+    switch (parseResponseHead(r1, false)) {
+        .ok => |rh| {
+            try std.testing.expectEqual(@as(u16, 200), rh.status_code);
+            try std.testing.expectEqual(@as(?usize, 11), rh.content_length);
+            try std.testing.expect(!rh.chunked);
+            try std.testing.expect(!rh.connection_close);
+            try std.testing.expect(!rh.is_sse);
+        },
+        else => return error.ExpectedOk,
+    }
+
+    const r_head = "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n";
+    switch (parseResponseHead(r_head, true)) {
+        .ok => |rh| try std.testing.expectEqual(@as(?usize, 0), rh.content_length),
+        else => return error.ExpectedOk,
+    }
+
+    const r_204 = "HTTP/1.1 204 No Content\r\nConnection: keep-alive, close\r\n\r\n";
+    switch (parseResponseHead(r_204, false)) {
+        .ok => |rh| {
+            try std.testing.expectEqual(@as(?usize, 0), rh.content_length);
+            try std.testing.expect(rh.connection_close);
+        },
+        else => return error.ExpectedOk,
+    }
+
+    const r_chunk = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 10\r\n\r\n";
+    switch (parseResponseHead(r_chunk, false)) {
+        .ok => |rh| {
+            try std.testing.expect(rh.chunked);
+            try std.testing.expectEqual(@as(?usize, null), rh.content_length);
+        },
+        else => return error.ExpectedOk,
+    }
+
+    const r_sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n";
+    switch (parseResponseHead(r_sse, false)) {
+        .ok => |rh| try std.testing.expect(rh.is_sse),
+        else => return error.ExpectedOk,
+    }
+
+    try std.testing.expect(parseResponseHead("HTTP/1.1 200 OK\r\n", false) == .incomplete);
+    try std.testing.expect(parseResponseHead("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", false) == .invalid);
+    try std.testing.expect(parseResponseHead("HTTP/2 200 OK\r\n\r\n", false) == .invalid);
+
+    const ka_req = "POST /eggs/alpha/inc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    const parsed = switch (parseRequest(ka_req)) {
+        .ok => |p| p,
+        else => return error.ExpectedOk,
+    };
+    var out: [512]u8 = undefined;
+    const kn = try buildForwardRequestMode(&out, parsed, ka_req, true);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..kn], "Connection: keep-alive\r\n") != null);
 }

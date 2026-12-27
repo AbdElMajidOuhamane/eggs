@@ -9,7 +9,7 @@ const s3 = @import("s3.zig");
 pub const events_smoke: usize = 20_000;
 pub const events_default: ?usize = null;
 
-const Op = enum { endpoint, host_port, lease_json, sigv4 };
+const Op = enum { endpoint, host_port, lease_json, sigv4, list_alarm_xml };
 
 const endpoints = [_][]const u8{
     "http://127.0.0.1:9000",
@@ -45,8 +45,8 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     _ = gpa;
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
-    const enabled = fuzz.swarmTake(rand, 4);
-    comptime assert(4 == @typeInfo(Op).@"enum".field_names.len);
+    const enabled = fuzz.swarmTake(rand, 5);
+    comptime assert(5 == @typeInfo(Op).@"enum".field_names.len);
 
     var buf: [512]u8 = undefined;
     var sig_out1: [1024]u8 = undefined;
@@ -62,7 +62,29 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
             .host_port => try fuzzHostPort(rand, &buf),
             .lease_json => try fuzzLeaseJson(rand, &buf),
             .sigv4 => try fuzzSigV4(rand, &sig_out1, &sig_out2),
+            .list_alarm_xml => try fuzzListAlarmXml(rand, &buf),
         }
+    }
+}
+
+fn fuzzListAlarmXml(rand: std.Random, buf: *[512]u8) !void {
+    const samples = [_][]const u8{
+        "<Contents><Key>eggs/default/a1/alarm.json</Key></Contents>",
+        "<Contents><Key>eggs/chat/room-1/alarm.json</Key><Key>eggs/bad..app/x/alarm.json</Key></Contents>",
+        "<Key>eggs/default/a/b/alarm.json</Key>",
+        "<Key>unclosed",
+        "",
+    };
+    const xml = if (rand.boolean())
+        fuzz.pick(rand, []const u8, &samples)
+    else
+        fuzz.randomSlice(rand, buf);
+    var out: [8]s3.RemoteAlarmKey = undefined;
+    const n1 = s3.parseListAlarmKeys(xml, &out);
+    const n2 = s3.parseListAlarmKeys(xml, &out);
+    if (n1 != n2 or n1 > out.len) return error.NotDeterministic;
+    for (out[0..n1]) |k| {
+        if (k.app_len == 0 or k.id_len == 0) return error.InvalidAlarmKey;
     }
 }
 
@@ -129,7 +151,7 @@ fn fuzzLeaseJson(rand: std.Random, buf: *[512]u8) !void {
 
 fn fuzzSigV4(rand: std.Random, out1: *[1024]u8, out2: *[1024]u8) !void {
     const methods = [_][]const u8{ "GET", "PUT", "HEAD" };
-    const uris = [_][]const u8{ "/bucket/eggs/default/alpha/egg.db", "/bucket/key" };
+    const uris = [_][]const u8{ "/bucket/eggs/default/alpha/egg.db", "/bucket/key", "/bucket?list-type=2&prefix=eggs%2F" };
     const hosts = [_][]const u8{ "127.0.0.1:9000", "r2.example.com" };
     const dates = [_][]const u8{ "20261219T000000Z", "20260101T123456Z" };
     const regions = [_][]const u8{ "us-east-1", "auto" };

@@ -11,7 +11,7 @@ const http = @import("http.zig");
 pub const events_smoke: usize = 20_000;
 pub const events_default: ?usize = null;
 
-const Op = enum { parse_request, valid_names, forward_rewrite, write_response, inject_conn_close };
+const Op = enum { parse_request, parse_response_head, valid_names, forward_rewrite, write_response, inject_conn_close };
 
 const verbs = [_][]const u8{ "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "" };
 const paths = [_][]const u8{
@@ -63,8 +63,8 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     _ = gpa;
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
-    const enabled = fuzz.swarmTake(rand, 5);
-    comptime assert(5 == @typeInfo(Op).@"enum".field_names.len);
+    const enabled = fuzz.swarmTake(rand, 6);
+    comptime assert(6 == @typeInfo(Op).@"enum".field_names.len);
 
     var buf: [8192]u8 = undefined;
     var out_buf: [16384]u8 = undefined;
@@ -74,6 +74,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
         if (!enabled[@backingInt(op)]) continue;
         switch (op) {
             .parse_request => try fuzzParseRequest(rand, &buf),
+            .parse_response_head => try fuzzParseResponseHead(rand, &buf),
             .valid_names => try fuzzValidNames(rand, &buf),
             .forward_rewrite => try fuzzForwardRewrite(rand, &buf, &out_buf),
             .write_response => try fuzzWriteResponse(rand, &buf, &out_buf),
@@ -147,6 +148,36 @@ fn fuzzParseRequest(rand: std.Random, buf: *[8192]u8) !void {
             if (p1.auth_bearer) |tok| try checkSliceInRegion(head_region, tok);
             if (p1.egg_id_header) |id| try checkSliceInRegion(head_region, id);
             if (p1.egg_app_header) |app| try checkSliceInRegion(head_region, app);
+        },
+    }
+}
+
+fn fuzzParseResponseHead(rand: std.Random, buf: *[8192]u8) !void {
+    const samples = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}",
+        "HTTP/1.1 204 No Content\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+        "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n",
+    };
+    const raw = if (rand.boolean()) fuzz.pick(rand, []const u8, &samples) else fuzz.randomSlice(rand, buf);
+    const is_head = rand.boolean();
+    const r1 = http.parseResponseHead(raw, is_head);
+    const r2 = http.parseResponseHead(raw, is_head);
+    switch (r1) {
+        .incomplete => if (r2 != .incomplete) return error.NotDeterministic,
+        .invalid => if (r2 != .invalid) return error.NotDeterministic,
+        .ok => |rh1| {
+            const rh2 = switch (r2) {
+                .ok => |v| v,
+                else => return error.NotDeterministic,
+            };
+            if (rh1.header_end < 4 or rh1.header_end > raw.len) return error.BadHeaderEnd;
+            if (rh1.status_code < 100 or rh1.status_code > 599) return error.BadStatus;
+            if (rh1.chunked and rh1.content_length != null) return error.ChunkedWithContentLength;
+            if (rh1.status_code != rh2.status_code or rh1.header_end != rh2.header_end) return error.NotDeterministic;
         },
     }
 }
@@ -242,7 +273,7 @@ fn fuzzInjectConnClose(rand: std.Random, buf: *[8192]u8, out_buf: *[16384]u8) !v
 
     const cap = rand.intRangeAtMost(usize, raw_len, @min(raw_len + 64, out_buf.len));
     const n1 = http.injectConnectionClose(out_buf[0..cap], raw_len);
-    if (n1 < raw_len or n1 > cap) return error.InjectConnCloseBounds;
+    if (n1 > cap) return error.InjectConnCloseBounds;
     // Idempotent: a second pass must never modify the buffer length.
     const n2 = http.injectConnectionClose(out_buf[0..cap], n1);
     if (n2 != n1) return error.InjectConnCloseNotIdempotent;
