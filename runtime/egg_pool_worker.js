@@ -72,6 +72,7 @@ function getOrOpenContext(id, eggDir) {
   const ctx = {
     id,
     db,
+    dir: eggDir,
     setAlarm(delayMs) {
       const fireAt = Date.now() + Math.max(0, Math.floor(Number(delayMs) || 0));
       fs.writeFile(alarmFile, `${fireAt}\n`);

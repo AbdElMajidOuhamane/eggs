@@ -14,6 +14,7 @@ comptime {
     _ = @import("storage/wal.zig");
     _ = @import("lifecycle/alarm.zig");
     _ = @import("lifecycle/egg_table.zig");
+    _ = @import("lifecycle/runtime_assets.zig");
     _ = @import("lifecycle/zygote.zig");
     _ = @import("lifecycle/worker_pool.zig");
     _ = @import("safety_tests.zig");

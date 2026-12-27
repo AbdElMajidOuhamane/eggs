@@ -47,6 +47,9 @@ const ctx = {
   get db() {
     return db;
   },
+  get dir() {
+    return eggDir;
+  },
   setAlarm(delayMs) {
     const fireAt = Date.now() + Math.max(0, Math.floor(Number(delayMs) || 0));
     fs.writeFile(alarmFile, `${fireAt}\n`);

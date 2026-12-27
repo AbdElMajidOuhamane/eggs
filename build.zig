@@ -1,4 +1,5 @@
 const std = @import("std");
+const zon = @import("build.zig.zon");
 
 fn eggsModule(
     b: *std.Build,
@@ -7,6 +8,8 @@ fn eggsModule(
     optimize: std.builtin.OptimizeMode,
     xev_shim: *std.Build.Module,
     eggcfg_mod: *std.Build.Module,
+    egg_boot_asset: *std.Build.Module,
+    egg_pool_worker_asset: *std.Build.Module,
 ) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = b.path(root_src),
@@ -16,6 +19,8 @@ fn eggsModule(
         .imports = &.{
             .{ .name = "xev", .module = xev_shim },
             .{ .name = "eggcfg", .module = eggcfg_mod },
+            .{ .name = "egg_boot_js", .module = egg_boot_asset },
+            .{ .name = "egg_pool_worker_js", .module = egg_pool_worker_asset },
         },
     });
 }
@@ -28,6 +33,7 @@ pub fn build(b: *std.Build) void {
 
     const eggcfg_opts = b.addOptions();
     eggcfg_opts.addOption(bool, "io_uring", io_uring);
+    eggcfg_opts.addOption([]const u8, "version", zon.version);
     const eggcfg_mod = eggcfg_opts.createModule();
 
     // Shared by exe, fuzzers, and tests so the three roots never drift apart.
@@ -42,10 +48,17 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const egg_boot_asset = b.createModule(.{
+        .root_source_file = b.path("runtime/egg_boot.js"),
+    });
+    const egg_pool_worker_asset = b.createModule(.{
+        .root_source_file = b.path("runtime/egg_pool_worker.js"),
+    });
+
     // ── Executable ──
     const exe = b.addExecutable(.{
         .name = "eggs",
-        .root_module = eggsModule(b, "src/main.zig", target, optimize, xev_shim, eggcfg_mod),
+        .root_module = eggsModule(b, "src/main.zig", target, optimize, xev_shim, eggcfg_mod, egg_boot_asset, egg_pool_worker_asset),
     });
     exe.root_module.strip = strip;
     b.installArtifact(exe);
@@ -60,7 +73,7 @@ pub fn build(b: *std.Build) void {
     // Run: zig build fuzz -- <target|smoke> [seed] [--events-max=N]
     const fuzz_exe = b.addExecutable(.{
         .name = "fuzz",
-        .root_module = eggsModule(b, "src/fuzz_tests.zig", target, optimize, xev_shim, eggcfg_mod),
+        .root_module = eggsModule(b, "src/fuzz_tests.zig", target, optimize, xev_shim, eggcfg_mod, egg_boot_asset, egg_pool_worker_asset),
     });
     fuzz_exe.stack_size = 4 * 1024 * 1024;
     fuzz_exe.root_module.omit_frame_pointer = false;
@@ -77,7 +90,7 @@ pub fn build(b: *std.Build) void {
 
     // ── Unit tests & kcov binary ──
     const unit_tests = b.addTest(.{
-        .root_module = eggsModule(b, "src/unit_tests.zig", target, optimize, xev_shim, eggcfg_mod),
+        .root_module = eggsModule(b, "src/unit_tests.zig", target, optimize, xev_shim, eggcfg_mod, egg_boot_asset, egg_pool_worker_asset),
     });
     unit_tests.root_module.strip = false;
     const run_unit_tests = b.addRunArtifact(unit_tests);
@@ -91,7 +104,7 @@ pub fn build(b: *std.Build) void {
     // ── Native micro-benchmark binary (src/bench_native.zig) ──
     const bench_exe = b.addExecutable(.{
         .name = "eggs-bench",
-        .root_module = eggsModule(b, "src/bench_native.zig", target, optimize, xev_shim, eggcfg_mod),
+        .root_module = eggsModule(b, "src/bench_native.zig", target, optimize, xev_shim, eggcfg_mod, egg_boot_asset, egg_pool_worker_asset),
     });
     const install_bench = b.addInstallArtifact(bench_exe, .{});
     const bench_build_step = b.step("bench:build", "Build native benchmark binary");

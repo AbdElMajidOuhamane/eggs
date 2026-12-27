@@ -88,7 +88,9 @@ pub const Config = struct {
     data_dir: []const u8 = ".eggs-data",
     entry_path: []const u8 = "examples/counter.js",
     boot_js_path: []const u8 = "runtime/egg_boot.js",
+    boot_js_explicit: bool = false,
     ff_bin: []const u8 = "ff",
+    ff_bin_explicit: bool = false,
     idle_timeout_ms: i64 = 30_000,
     ws_hibernate_idle_ms: i64 = 0,
     backup_interval_ms: i64 = 0,
@@ -97,6 +99,7 @@ pub const Config = struct {
     isolation: IsolationMode = .process,
     pool_workers: u8 = 4,
     pool_boot_js_path: []const u8 = "runtime/egg_pool_worker.js",
+    pool_boot_js_explicit: bool = false,
     max_heap: []const u8 = "32MB",
     worker_heap: ?[]const u8 = null,
     max_stack: []const u8 = "1MB",
@@ -109,6 +112,7 @@ pub const Config = struct {
     deny_net: ?[]const u8 = null,
     deny_private_net: bool = false,
     show_help: bool = false,
+    show_version: bool = false,
 
     apps: [MAX_APPS]AppSpec = @splat(.{}),
     app_count: u8 = 1,
@@ -261,6 +265,7 @@ fn parseStorageOrClusterFlag(
     } else if (matchValueFlag(arg, args, i, "--pool-boot-js")) |val| {
         if (val.len == 0) return ParseError.InvalidValue;
         cfg.pool_boot_js_path = val;
+        cfg.pool_boot_js_explicit = true;
     } else {
         return false;
     }
@@ -340,6 +345,9 @@ pub fn parseArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseE
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             cfg.show_help = true;
             return cfg;
+        } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "-V")) {
+            cfg.show_version = true;
+            return cfg;
         } else if (std.mem.eql(u8, arg, "--no-sandbox")) {
             cfg.enable_sandbox = false;
         } else if (std.mem.eql(u8, arg, "--deny-private-net")) {
@@ -371,9 +379,11 @@ pub fn parseArgsDiag(args: []const []const u8, err_arg_out: *?[]const u8) ParseE
         } else if (matchValueFlag(arg, args, &i, "--boot-js")) |val| {
             if (val.len == 0) return ParseError.InvalidValue;
             cfg.boot_js_path = val;
+            cfg.boot_js_explicit = true;
         } else if (matchValueFlag(arg, args, &i, "--ff-bin")) |val| {
             if (val.len == 0) return ParseError.InvalidValue;
             cfg.ff_bin = val;
+            cfg.ff_bin_explicit = true;
         } else if (matchValueFlag(arg, args, &i, "--idle-ms")) |val| {
             cfg.idle_timeout_ms = std.fmt.parseInt(i64, val, 10) catch return ParseError.InvalidValue;
             if (cfg.idle_timeout_ms < 100) return ParseError.InvalidValue;
@@ -508,4 +518,36 @@ test "parseArgs ff 0.6.0 worker-heap, wall-timeout, and deny-net" {
 
     const dup_rp = [_][]const u8{ "eggs", "--region-peer", "eu-west=10.0.0.1:8787", "--region-peer", "eu-west=10.0.0.2:8787" };
     try std.testing.expectError(ParseError.InvalidValue, parseArgs(&dup_rp));
+}
+
+test "parseArgs boot_js_explicit and pool_boot_js_explicit flags" {
+    const def_args = [_][]const u8{"eggs"};
+    const def_cfg = try parseArgs(&def_args);
+    try std.testing.expect(!def_cfg.boot_js_explicit);
+    try std.testing.expect(!def_cfg.pool_boot_js_explicit);
+    try std.testing.expect(!def_cfg.ff_bin_explicit);
+
+    const ov_args = [_][]const u8{
+        "eggs",
+        "--boot-js",
+        "custom_boot.js",
+        "--pool-boot-js=custom_pool.js",
+        "--ff-bin=/opt/bin/ff",
+    };
+    const ov_cfg = try parseArgs(&ov_args);
+    try std.testing.expect(ov_cfg.boot_js_explicit);
+    try std.testing.expect(ov_cfg.pool_boot_js_explicit);
+    try std.testing.expect(ov_cfg.ff_bin_explicit);
+    try std.testing.expectEqualStrings("custom_boot.js", ov_cfg.boot_js_path);
+    try std.testing.expectEqualStrings("custom_pool.js", ov_cfg.pool_boot_js_path);
+    try std.testing.expectEqualStrings("/opt/bin/ff", ov_cfg.ff_bin);
+}
+
+test "parseArgs version flags" {
+    const cases = [_][]const u8{ "--version", "-v", "-V" };
+    for (cases) |flag| {
+        const args = [_][]const u8{ "eggs", flag };
+        const cfg = try parseArgs(&args);
+        try std.testing.expect(cfg.show_version);
+    }
 }

@@ -7,6 +7,7 @@ const log = @import("core/log.zig");
 const ui = @import("core/ui.zig");
 const xev = @import("xev");
 const server_mod = @import("net/server.zig");
+const runtime_assets = @import("lifecycle/runtime_assets.zig");
 const storage = @import("storage/s3.zig");
 
 var g_stop: std.atomic.Value(bool) = .{ .raw = false };
@@ -118,10 +119,14 @@ pub fn main(init: std.process.Init) !void {
         try runDeploy(init.io, args[2..]);
         return;
     }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "version")) {
+        ui.printVersion(init.io);
+        return;
+    }
 
     const tty_color = ui.colorEnabled(ui.isStderrTty());
     var bad_arg: ?[]const u8 = null;
-    const cfg = config.parseArgsDiag(args, &bad_arg) catch |err| {
+    var cfg = config.parseArgsDiag(args, &bad_arg) catch |err| {
         ui.printArgError("eggs", err, bad_arg, tty_color);
         std.process.exit(1);
     };
@@ -129,6 +134,23 @@ pub fn main(init: std.process.Init) !void {
         ui.printUsage(tty_color);
         return;
     }
+    if (cfg.show_version) {
+        ui.printVersion(init.io);
+        return;
+    }
+
+    var ff_bin_buf: [config.MAX_PATH_BYTES]u8 = @splat(0);
+    var old_ff_ver: runtime_assets.FfVersion = .{ .major = 0, .minor = 0, .patch = 0 };
+    const resolved_ff = runtime_assets.resolveFfBin(init.io, cfg.ff_bin, cfg.ff_bin_explicit, &ff_bin_buf, &old_ff_ver) catch |err| {
+        const display_path = if (err == error.FfVersionTooOld) blk: {
+            const len = std.mem.indexOfScalar(u8, &ff_bin_buf, 0) orelse ff_bin_buf.len;
+            break :blk if (len > 0) ff_bin_buf[0..len] else cfg.ff_bin;
+        } else cfg.ff_bin;
+        const ver_opt: ?runtime_assets.FfVersion = if (err == error.FfVersionTooOld) old_ff_ver else null;
+        ui.printFfResolveError(err, display_path, cfg.ff_bin_explicit, ver_opt, tty_color);
+        std.process.exit(1);
+    };
+    cfg.ff_bin = resolved_ff.path;
 
     log.configure(cfg.log_format);
     installSignals();

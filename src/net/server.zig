@@ -11,6 +11,7 @@ const log = @import("../core/log.zig");
 const http = @import("http.zig");
 const upstream_pool_mod = @import("upstream_pool.zig");
 const egg_table = @import("../lifecycle/egg_table.zig");
+const runtime_assets = @import("../lifecycle/runtime_assets.zig");
 const zygote_mod = @import("../lifecycle/zygote.zig");
 const worker_pool_mod = @import("../lifecycle/worker_pool.zig");
 const lease = @import("../storage/lease.zig");
@@ -116,6 +117,8 @@ pub const Server = struct {
     conn_last_io_ms: [config.MAX_CONNS]i64 = @splat(0),
     conns: [config.MAX_CONNS]Conn = undefined,
     generated_node_id: [13]u8 = undefined,
+    embedded_boot_path: [config.MAX_PATH_BYTES]u8 = undefined,
+    embedded_pool_boot_path: [config.MAX_PATH_BYTES]u8 = undefined,
 
     // Fixed storage for dynamically deployed app names & entry paths (zero leaks).
     deployed_names: [config.MAX_APPS][config.MAX_APP_NAME_LEN]u8 = undefined,
@@ -144,6 +147,20 @@ pub const Server = struct {
             const hex = std.fmt.bytesToHex(rnd, .lower);
             _ = std.fmt.bufPrint(&self.generated_node_id, "node-{s}", .{&hex}) catch unreachable;
             self.cfg.node_id = &self.generated_node_id;
+        }
+        if (!self.cfg.boot_js_explicit or !self.cfg.pool_boot_js_explicit) {
+            const paths = try runtime_assets.materialize(
+                io,
+                self.cfg.data_dir,
+                &self.embedded_boot_path,
+                &self.embedded_pool_boot_path,
+            );
+            if (!self.cfg.boot_js_explicit) {
+                self.cfg.boot_js_path = paths.boot_path;
+            }
+            if (!self.cfg.pool_boot_js_explicit) {
+                self.cfg.pool_boot_js_path = paths.pool_boot_path;
+            }
         }
         self.stop_flag = stop_flag;
         self.requests_total = 0;

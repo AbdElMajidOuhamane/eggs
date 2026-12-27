@@ -4,7 +4,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const eggcfg = @import("eggcfg");
 const config = @import("config.zig");
+const runtime_assets = @import("../lifecycle/runtime_assets.zig");
 
 const ansi_reset = "\x1b[0m";
 const ansi_bold = "\x1b[1m";
@@ -244,7 +246,8 @@ pub fn printUsage(color: bool) void {
         "{s}eggs{s} {s}- Fairyfly stateful-cell daemon (QuickJS-ng process isolation){s}\n\n" ++
             "{s}Usage:{s}\n" ++
             "  eggs [options]\n" ++
-            "  eggs deploy --target <url> --app <name> --entry <path> [--token <secret>]\n\n" ++
+            "  eggs deploy --target <url> --app <name> --entry <path> [--token <secret>]\n" ++
+            "  eggs version\n\n" ++
             "{s}Server & Apps:{s}\n" ++
             "  --host <ip>               Bind address (default: 127.0.0.1)\n" ++
             "  --port <n>                Listen port (default: 8787)\n" ++
@@ -252,8 +255,8 @@ pub fn printUsage(color: bool) void {
             "  --data-dir <path>         State directory for SQLite & leases (default: .eggs-data)\n" ++
             "  --entry <path>            Default app JS/TS module (default: examples/counter.js)\n" ++
             "  --app <name>=<path>       Register additional app bundle (repeatable, up to 15; 16 apps total with default)\n" ++
-            "  --boot-js <path>          Fairyfly bootstrapper (default: runtime/egg_boot.js)\n" ++
-            "  --ff-bin <path>           Path to Fairyfly binary (default: ff)\n\n" ++
+            "  --boot-js <path>          Fairyfly bootstrapper (default: embedded)\n" ++
+            "  --ff-bin <path>           Path to Fairyfly binary (default: auto-detect ff)\n\n" ++
             "{s}Lifecycle & Limits:{s}\n" ++
             "  --idle-ms <ms>            Idle hibernation timeout in ms (default: 30000)\n" ++
             "  --ws-hibernate-ms <ms>    Hibernate idle WS/SSE eggs after ms (default: 0 = off)\n" ++
@@ -288,6 +291,7 @@ pub fn printUsage(color: bool) void {
             "  --s3-secret-key <secret>  S3/R2 secret access key\n" ++
             "  --s3-insecure-tls         Skip TLS cert verification for self-signed S3\n" ++
             "  --log-format <mode>       Output format: auto | pretty | json (default: auto)\n" ++
+            "  -v, -V, --version         Show version and exit\n" ++
             "  -h, --help                Show this help\n",
         .{ h, r, d, r, h, r, h, r, h, r, h, r, h, r },
     );
@@ -349,6 +353,67 @@ pub fn printDeployResult(
     } else {
         std.debug.print("\n", .{});
     }
+}
+
+pub fn printFfResolveError(
+    err: runtime_assets.ResolveFfError,
+    ff_bin: []const u8,
+    explicit: bool,
+    found_ver: ?runtime_assets.FfVersion,
+    color: bool,
+) void {
+    const red = if (color) ansi_red_bold else "";
+    const dim = if (color) ansi_dim else "";
+    const rst = if (color) ansi_reset else "";
+
+    switch (err) {
+        error.FfNotFound => {
+            if (explicit) {
+                std.debug.print("{s}error:{s} Fairyfly runtime '{s}' not found or not executable\n", .{ red, rst, ff_bin });
+                std.debug.print("{s}hint:{s}  pass a valid executable path with --ff-bin <path>\n", .{ dim, rst });
+                return;
+            }
+            std.debug.print("{s}error:{s} Fairyfly runtime 'ff' not found (checked PATH, next to eggs, and ~/.local/bin/ff)\n", .{ red, rst });
+            std.debug.print("{s}hint:{s}  install ff: curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/ff/main/install.sh | sh\n", .{ dim, rst });
+            std.debug.print("{s}hint:{s}  or pass an explicit binary with --ff-bin <path>\n", .{ dim, rst });
+        },
+        error.FfNotFairyfly => {
+            std.debug.print("{s}error:{s} '{s}' is not a valid Fairyfly runtime (failed 'ff --version' check)\n", .{ red, rst, ff_bin });
+            std.debug.print("{s}hint:{s}  pass a valid Fairyfly binary with --ff-bin <path>\n", .{ dim, rst });
+        },
+        error.FfVersionTooOld => {
+            const v = found_ver orelse runtime_assets.FfVersion{ .major = 0, .minor = 0, .patch = 0 };
+            const min = runtime_assets.MIN_FF_VERSION;
+            std.debug.print(
+                "{s}error:{s} Fairyfly runtime '{s}' is v{d}.{d}.{d}, but eggs requires >= v{d}.{d}.{d}\n",
+                .{ red, rst, ff_bin, v.major, v.minor, v.patch, min.major, min.minor, min.patch },
+            );
+            std.debug.print("{s}hint:{s}  upgrade ff: ff upgrade\n", .{ dim, rst });
+            std.debug.print("{s}hint:{s}  or pass a newer binary with --ff-bin <path>\n", .{ dim, rst });
+        },
+        error.PathTooLong => printArgError("eggs", error.InvalidValue, "--ff-bin", color),
+    }
+}
+
+pub fn formatVersion(buf: []u8) []const u8 {
+    return std.fmt.bufPrint(buf, "eggs {s} ({s}-{s})\n", .{
+        eggcfg.version,
+        @tagName(builtin.os.tag),
+        @tagName(builtin.cpu.arch),
+    }) catch "eggs\n";
+}
+
+pub fn printVersion(io: std.Io) void {
+    var buf: [128]u8 = undefined;
+    const line = formatVersion(&buf);
+    std.Io.File.stdout().writeStreamingAll(io, line) catch {};
+}
+
+test "ui formatVersion" {
+    var buf: [128]u8 = undefined;
+    const v = formatVersion(&buf);
+    try std.testing.expect(std.mem.startsWith(u8, v, "eggs " ++ eggcfg.version ++ " ("));
+    try std.testing.expect(std.mem.endsWith(u8, v, ")\n"));
 }
 
 test "ui resolvePretty" {
