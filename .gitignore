@@ -10,8 +10,6 @@ zig-pkg/
 eggs-*-data/
 kcov-output/
 bench/
-examples/*
-!examples/eggs-cloud/
 *.db
 *.db-wal
 *.db-shm
