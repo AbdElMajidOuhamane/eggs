@@ -65,7 +65,7 @@ cov:
 	zig build fuzz:build -Doptimize=ReleaseSafe $(ZIGFLAGS)
 	$(KCOV) --include-path=./src kcov-output ./zig-out/bin/fuzz smoke
 	@for s in 123 124 125 126 127; do \
-		for t in http config pool alarm egg_table s3; do \
+		for t in http ws_sse migration config pool alarm egg_table zygote worker_pool s3 wal; do \
 			$(KCOV) --include-path=./src kcov-output ./zig-out/bin/fuzz $$t $$s --events-max=50000 || exit 1; \
 		done; \
 	done
