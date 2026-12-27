@@ -45,7 +45,9 @@ The `Upgrade` and `Connection` headers are required for WebSocket routes.
 
 ## Protect Control Routes
 
-If `--admin-token` is set, `/_eggs/stats`, `/_eggs/metrics`, `/_eggs/list`, `/_eggs/deploy`, hibernation, and alarm control routes require `Authorization: Bearer <secret>`. `/_eggs/health` remains public. Egg routes (`/eggs/...`, `/apps/...`) are not protected by `--admin-token`, so restrict them at the proxy if they should not be public. See [API & CLI Reference](../reference/api-and-cli.md#authentication) for the exact auth scope.
+If `--admin-token` is set, `/_eggs/stats`, `/_eggs/metrics`, `/_eggs/list`, `/_eggs/deploy`, hibernate, alarm, and migrate control routes require `Authorization: Bearer <secret>`. `/_eggs/health` remains public. Without `--admin-token`, mutating control routes require a loopback bind host and reject requests with an `Origin` header or `Sec-Fetch-Site: cross-site` (`403`). Egg routes (`/eggs/...`, `/apps/...`) are not protected by `--admin-token`, so restrict them at the proxy if they should not be public; `/__eggs/*` internal paths are rejected on Egg routes. See [API & CLI Reference](../reference/api-and-cli.md#authentication) for the exact auth scope.
+
+When proxying SSE (`Accept: text/event-stream`), disable proxy response buffering so events stream immediately. WebSocket and SSE connections can also be parked/hibernated with `--ws-hibernate-ms`; the proxy should allow long-lived keep-alive connections.
 
 ## Related
 

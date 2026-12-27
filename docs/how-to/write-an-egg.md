@@ -80,9 +80,11 @@ export default {
 };
 ```
 
-Each Egg process has its own module state and its own `egg.db`. Module-level variables such as `schemaReady` reset when the process hibernates and re-hatches; the database file persists.
+Each Egg process has its own module state and its own `egg.db`. Module-level variables such as `schemaReady` reset when the process hibernates and re-hatches; the database file persists. (In `--isolation=pool`, a worker process is shared by multiple Eggs: each Egg gets its own `ctx`/`Database`, but module-level variables are shared by Eggs handled by that worker.)
 
-> **Do not call `ctx.db.close()`** inside `fetch`, `onAlarm`, or WebSocket handlers. The bootstrapper owns the database lifetime and closes it during hibernation.
+For online snapshots, `ctx.backup()` runs `PRAGMA wal_checkpoint(PASSIVE)` and returns `true` (or `false` if no database is open), and `ctx.serialize()` checkpoints and returns the bytes of `<egg_dir>/egg.db` (or `null` if unavailable).
+
+> **Do not call `ctx.db.close()`** inside `fetch`, `onAlarm`, or WebSocket handlers. The bootstrapper owns the database lifetime and closes it during hibernation or pool context eviction.
 
 ## 3. Handle WebSockets
 
@@ -112,9 +114,9 @@ export default {
 };
 ```
 
-`eggs` preserves the `Connection` and `Upgrade` headers and switches to a bidirectional raw TCP tunnel after writing the upstream request, so the WebSocket handshake and frames pass through untouched.
+`eggs` preserves the `Connection` and `Upgrade` headers and switches to a bidirectional raw TCP tunnel after writing the upstream request, so the WebSocket handshake and frames pass through untouched. (Pool mode's `runtime/egg_pool_worker.js` does not currently wire `mod.websocket`.)
 
-An open WebSocket counts as `in_flight`, so a warm Egg with active WebSocket connections will not idle-hibernate or complete a rolling deploy reload until those connections close.
+An open WebSocket (or SSE stream) counts as `in_flight`, so a warm Egg with active connections will not idle-hibernate or complete a rolling deploy reload until those connections close. With `--ws-hibernate-ms > 0`, the daemon instead parks idle WebSocket/SSE connections, answers WebSocket pings locally, sends SSE keepalive comments, releases the Egg's `in_flight` reference so it can hibernate, and wakes/reconnects when a data frame arrives (see [API & CLI Reference](../reference/api-and-cli.md#cli-flags-eggs)).
 
 **Success check:** connect with `ff` using the snippet in [Getting Started](../tutorials/getting-started.md#3-run-multi-app-mode-http-websockets-alarms) and see messages delivered to peers.
 
@@ -134,7 +136,7 @@ export default {
 };
 ```
 
-On hibernation the bootstrapper calls `onHibernate`, runs `PRAGMA wal_checkpoint(TRUNCATE)`, closes the database, and exits `0`. If `onHibernate` throws, the remaining checkpoint/close steps are skipped and the error is logged — keep the hook non-throwing and never close the database yourself. See [Bootstrapper Endpoints](../reference/bootstrapper-endpoints.md#hibernation-sequence) for the exact sequence.
+On hibernation the bootstrapper calls `onHibernate`, runs `PRAGMA wal_checkpoint(TRUNCATE)`, closes the database, and exits `0` (pool mode closes the per-Egg context without exiting the worker). If `onHibernate` throws, the remaining checkpoint/close steps are skipped and the error is logged — keep the hook non-throwing and never close the database yourself. See [Bootstrapper Endpoints](../reference/bootstrapper-endpoints.md#hibernation-sequence) for the exact sequence.
 
 ## Related
 

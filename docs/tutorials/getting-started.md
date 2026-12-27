@@ -15,9 +15,9 @@ In this tutorial you will install `eggs`, run a SQLite-backed counter Egg, hatch
    ```sh
    curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/ff/main/install.sh | sh
    ```
-2. **Download the `eggs` release archive** for your platform (`linux-x86_64`, `linux-aarch64`, or `macos-aarch64`) and extract `eggs` + `runtime/egg_boot.js` (plus `seccomp-iouring.json` for Linux Docker). Put `eggs` on your `PATH`.
+2. **Download the `eggs` release archive** for your platform (`linux-x86_64`, `linux-aarch64`, or `macos-aarch64`) and extract `eggs` + `runtime/egg_boot.js` (plus `runtime/egg_pool_worker.js` if you plan to use `--isolation=pool`, and `seccomp-iouring.json` for Linux Docker). Put `eggs` on your `PATH`.
 
-The default `--boot-js` (`runtime/egg_boot.js`) path is relative to the daemon's current working directory, so run from the extracted release directory or pass `--boot-js /path/to/egg_boot.js`.
+The default `--boot-js` (`runtime/egg_boot.js`) and `--pool-boot-js` (`runtime/egg_pool_worker.js`) paths are relative to the daemon's current working directory, so run from the extracted release directory or pass absolute paths with `--boot-js` / `--pool-boot-js`.
 
 On Linux, `eggs` uses `io_uring` by default. If `io_uring` is unavailable on your host kernel or container, `eggs` prints `eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll` and exits — use the Linux `epoll` release binary instead, or on Docker pass `--security-opt seccomp=seccomp-iouring.json` so `io_uring` and `--simple-sandbox` both work.
 
@@ -90,7 +90,7 @@ curl -s http://127.0.0.1:8787/eggs/alpha/count
 
 Requests that arrive while an Egg is briefly in state `hibernating` receive `503 {"error":"egg is hibernating, retry shortly"}`. Once the process exits and the next 100 ms sweep clears the slot, the next request hatches a fresh process.
 
-To protect control routes, add `--admin-token <secret>` and send `Authorization: Bearer <secret>` on `/_eggs/*` routes other than health. Egg routes themselves are not protected by `--admin-token`.
+To protect control routes, add `--admin-token <secret>` and send `Authorization: Bearer <secret>` on `/_eggs/*` routes other than health. Without `--admin-token`, mutating control routes (deploy, hibernate, alarm, migrate) are only allowed on a loopback bind host and reject cross-origin browser requests. Egg routes themselves are not protected by `--admin-token`.
 
 ## 2. Inspect Local State on Disk
 
@@ -133,7 +133,7 @@ released_ms=123456999
 state=hibernated
 ```
 
-With S3 sync enabled, an active `lease.json` and `egg.db` snapshot also exist remotely under `/<bucket>/eggs/<app>/<id>/` (the app segment is literally `default` for the default app). See [S3 Leases and Snapshots](../explanation/s3-leases-and-snapshots.md) and the [storage layout reference](../reference/limits-and-defaults.md#local-state-layout).
+With S3 sync enabled, remote objects also exist under `/<bucket>/eggs/<app>/<id>/`: an active `lease.json` (with `region` and `expires_ms` TTL), `egg.db` snapshot, `manifest.json`, optional WAL segments under `wal/<base_epoch>/<seq>.wal`, and optional `alarm.json` (the app segment is literally `default` for the default app). See [S3 Leases and Snapshots](../explanation/s3-leases-and-snapshots.md) and the [limits reference](../reference/limits-and-defaults.md#remote-object-keys).
 
 ## 3. Run Multi-App Mode (HTTP + WebSockets + Alarms)
 
@@ -177,6 +177,15 @@ ws.onmessage = (e) => { console.log(e.data); ws.close(); };
 ```
 
 **Success check:** the alarm fires and appears in the room history, and the WebSocket client receives a message back.
+
+## Optional Next Experiments
+
+Try the newer scaling and connection features:
+
+- **Pre-warmed zygotes and LRU eviction:** add `--zygote-pool 2 --max-active-eggs 2`; watch `eggs_zygote_claims_total` and `eggs_evictions_total` in `/_eggs/metrics`.
+- **WS/SSE hibernation:** add `--ws-hibernate-ms 400 --idle-ms 400`; keep a WebSocket open idle and watch the Egg hibernate while pings still get pongs locally and the next message wakes it.
+- **Pool isolation:** run with `--isolation=pool --pool-workers 2`; multiple Eggs share worker processes with per-Egg SQLite/ctx isolation.
+- **Multi-node region routing and migration:** see [Sync State with S3](../how-to/sync-state-with-s3.md).
 
 ## Next steps
 

@@ -9,7 +9,7 @@ audience: competent users
 
 This guide shows how to configure `eggs` logging, scrape its Prometheus metrics, and inspect stats and live Egg state. For complete field tables, see the [Observability reference](../reference/observability.md).
 
-**Prerequisites:** a running `eggs` daemon. If `--admin-token` is set, include `Authorization: Bearer <secret>` on control routes.
+**Prerequisites:** a running `eggs` daemon. If `--admin-token` is set, include `Authorization: Bearer <secret>` on control routes (`/_eggs/stats`, `/metrics`, `/list`, `/deploy`, hibernate, alarm, and migrate).
 
 ## 1. Configure Log Output
 
@@ -36,20 +36,20 @@ curl -s -H "Authorization: Bearer $EGGS_ADMIN_TOKEN" \
   http://127.0.0.1:8787/_eggs/metrics
 ```
 
-Point your Prometheus scrape config at `/_eggs/metrics` on the daemon. See the [metrics reference](../reference/observability.md#prometheus-metrics-get-_eggsmetrics) for the 13 metric names and their semantics.
+Point your Prometheus scrape config at `/_eggs/metrics` on the daemon. See the [metrics reference](../reference/observability.md#prometheus-metrics-get-_eggsmetrics) for all 18 metric names and their semantics, including the newer eviction, zygote-claim, lease-fencing, and upstream-pool counters.
 
 **Success check:** `eggs_requests_total` increases after requests.
 
 ## 3. Read Stats JSON
 
-`GET /_eggs/stats` returns the same counters plus capacity fields and total connections/alarms:
+`GET /_eggs/stats` returns the core counters plus capacity fields and total connections/alarms:
 
 ```sh
 curl -s -H "Authorization: Bearer $EGGS_ADMIN_TOKEN" \
   http://127.0.0.1:8787/_eggs/stats
 ```
 
-See [Stats JSON](../reference/observability.md#stats-json-get-_eggsstats) for all fields.
+See [Stats JSON](../reference/observability.md#stats-json-get-_eggsstats) for all fields. Note that stats JSON does not include the newer eviction/zygote/fencing/upstream-pool counters; use `/_eggs/metrics` for those.
 
 ## 4. Inspect Live Eggs
 
@@ -60,12 +60,15 @@ curl -s -H "Authorization: Bearer $EGGS_ADMIN_TOKEN" \
   http://127.0.0.1:8787/_eggs/list
 ```
 
-Each entry includes `app`, `id`, `state`, `port`, `pid`, `epoch`, and `in_flight`. See [Inspecting Live Eggs](../reference/observability.md#inspecting-live-eggs-get-_eggslist) for field meanings.
+Each entry includes `app`, `id`, `state`, `port`, `pid`, `epoch`, and `in_flight`. See [Inspecting Live Eggs](../reference/observability.md#inspecting-live-eggs-get-_eggslist) for field meanings (including pool-worker/zygote ports and parked WS/SSE `in_flight` behavior).
 
-## 5. Watch Deployments and S3 Sync
+## 5. Watch Deployments, Workers, and S3 Sync
 
-- Deployment reloads emit `app_deploy` events and increment `eggs_deploys_total`.
-- S3 pull/push/backup activity emits `s3_*` events and increments the matching counters.
+- Deployment reloads invalidate standby zygotes/pool workers, emit `app_deploy` events, and increment `eggs_deploys_total`.
+- Standby zygote activations emit `egg_zygote_claim` and increment `eggs_zygote_claims_total`; `--max-active-eggs` LRU evictions increment `eggs_evictions_total`.
+- Upstream keep-alive socket reuse hits/misses increment `eggs_upstream_pool_hits_total` / `eggs_upstream_pool_misses_total`.
+- S3 pull/push/backup activity emits `s3_push_error`, `s3_wal_backup`, `s3_backup`, and `s3_backup_error` events and increments the matching counters.
+- Lease TTL expiry/CAS loss emits `egg_lease_fenced` with `reason` and increments `eggs_lease_fences_total`.
 - Peer forwarding emits `peer_forward` events and increments `eggs_peer_forwards_total`.
 
 ## Related

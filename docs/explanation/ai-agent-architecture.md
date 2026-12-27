@@ -6,7 +6,7 @@ type: explanation
 
 # AI Agent Architecture
 
-`eggs` maps naturally to multi-agent AI systems: every agent instance (or user session / task) runs as its own isolated `ff` OS process with a private SQLite database (`ctx.db`), durable wake-up alarms (`ctx.setAlarm` / `onAlarm`), and scale-to-zero hibernation.
+`eggs` maps naturally to multi-agent AI systems: in the default process isolation mode every agent instance (or user session / task) runs as its own isolated `ff` OS process with a private SQLite database (`ctx.db`), durable wake-up alarms (`ctx.setAlarm` / `onAlarm`), and scale-to-zero hibernation. Optional `--zygote-pool` keeps pre-warmed standby processes for faster hatches, and `--isolation=pool` can multiplex Eggs into shared workers when lower memory matters more than per-agent process isolation.
 
 For the hands-on path, see [Build Your First AI Agent](../tutorials/build-your-first-ai-agent.md) and [Build Multi-Agent Apps](../how-to/build-multi-agent-apps.md).
 
@@ -14,12 +14,12 @@ For the hands-on path, see [Build Your First AI Agent](../tutorials/build-your-f
 
 - **1 Agent = 1 Isolated Egg**: Conversation history, tool state, and memory live in `<egg_dir>/egg.db` — zero shared-database contention or cross-agent data leaks.
 - **Scale-to-Zero Memory**: Idle agents hibernate (`onHibernate` + `wal_checkpoint(TRUNCATE)`) and drop to **0 MiB RAM**, waking in a few milliseconds on the next message.
-- **Autonomous Wake-Ups**: `ctx.setAlarm(delayMs)` schedules retries, follow-ups, or periodic checks even after the agent has hibernated.
-- **Kernel Guardrails**: Each agent runs under deny-by-default `--allow-read/write/net/env`, heap/CPU caps, and Linux Landlock + seccomp-bpf (`--simple-sandbox`).
+- **Autonomous Wake-Ups**: `ctx.setAlarm(delayMs)` schedules retries, follow-ups, or periodic checks even after the agent has hibernated. With S3 enabled, control-API alarms are also replicated to `alarm.json` and discovered by other nodes.
+- **Kernel Guardrails**: Each agent runs under deny-by-default `--allow-read/write/net/env`, heap/CPU caps, optional `--worker-heap`/`--wall-timeout`/`--deny-net`, and Linux Landlock + seccomp-bpf (`--simple-sandbox`). Zygote/pool workers are scoped to the app eggs directory.
 
 ## Secrets and Environment Isolation
 
-`eggs` intentionally runs every Egg with `--allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR` and only passes those variables plus `FF_WATCH_PARENT` and `PATH` into the child process. Arbitrary host environment variables (like `OPENAI_API_KEY`) are **not** forwarded into Eggs. To keep API keys out of agent code, route outbound LLM calls through a local proxy/gateway allowed via `--allow-net` or pass scoped per-request tokens in headers.
+`eggs` intentionally runs every Egg with `--allow-env=EGG_ID,EGG_PORT,EGG_DB,EGG_ENTRY,EGG_DIR,EGG_INTERNAL_TOKEN` and only passes those variables plus `FF_WATCH_PARENT` and `PATH` into the child process. Arbitrary host environment variables (like `OPENAI_API_KEY`) are **not** forwarded into Eggs. To keep API keys out of agent code, route outbound LLM calls through a local proxy/gateway allowed via `--allow-net` or pass scoped per-request tokens in headers.
 
 ## Idle Hibernation vs. Slow LLM Calls
 
@@ -27,7 +27,7 @@ Active HTTP `fetch` requests and open WebSockets increment `in_flight`, so an Eg
 
 ## Multi-Node Scale
 
-Enable `--s3-endpoint`, `--s3-bucket`, `--node-id`, and `--advertise-addr` so agent SQLite state syncs to S3/R2 and requests transparently forward to the node holding that agent's lease. The lease and snapshot model is described in [S3 Leases and Snapshots](s3-leases-and-snapshots.md); setup steps are in [Sync State with S3](../how-to/sync-state-with-s3.md).
+Enable `--s3-endpoint`, `--s3-bucket`, `--node-id`, `--advertise-addr`, `--region`, and `--region-peer` so agent SQLite state syncs to S3/R2 (snapshots + WAL segments/manifests), alarms replicate, and requests transparently forward to the node holding the agent's TTL-renewed lease (or the target region peer via `X-Egg-Region`/`region=`). `ctx.setAlarm` state and tool context live in `<egg_dir>/egg.db`; live migration is available via `POST /_eggs/migrate/<id>?region=<name>`. The lease and snapshot model is described in [S3 Leases and Snapshots](s3-leases-and-snapshots.md); setup steps are in [Sync State with S3](../how-to/sync-state-with-s3.md).
 
 ## Related
 

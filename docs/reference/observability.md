@@ -10,7 +10,7 @@ type: reference
 
 ## Authentication
 
-When `--admin-token <secret>` is set, `/_eggs/stats`, `/_eggs/metrics`, `/_eggs/list`, `/_eggs/deploy`, hibernate, and alarm control routes require:
+When `--admin-token <secret>` is set, `/_eggs/stats`, `/_eggs/metrics`, `/_eggs/list`, `/_eggs/deploy`, hibernate, alarm, and migrate control routes require:
 
 ```http
 Authorization: Bearer <secret>
@@ -33,7 +33,7 @@ Common fields:
 | Field | Meaning |
 |---|---|
 | `ts` | Daemon wall-clock time in epoch milliseconds |
-| `node` | `--node-id` |
+| `node` | `--node-id` (or the generated `node-<hex>` ID when S3 is enabled and `--node-id` was not explicit) |
 | `event` | Event name |
 | `app` | App name (`default` for daemon-level events) |
 | `egg` | Egg ID (`-` for daemon-level events) |
@@ -44,21 +44,24 @@ Extra fields are appended per event:
 |---|---|---|
 | `daemon_start` | `listen` (`"host:port"`), `idle_ms`, `backup_ms` | After `Server.create` succeeds (**JSON mode only**; pretty mode prints the 5-line startup banner) |
 | `daemon_stop` | *(none)* | After the event loop returns on stopping signal (**JSON mode only**; pretty mode prints `eggs stopped  hatches=<N> crashes=<N>`) |
-| `egg_hatch` | `port`, `pid`, `epoch` | After `ff` spawn + local lease acquisition succeeds |
-| `egg_hatch_error` | `err` | `spawnProcess` returns an error during a request-triggered hatch |
+| `egg_hatch` | `port`, `pid`, `epoch` | After a direct `ff` Egg spawn + local lease acquisition succeeds |
+| `egg_zygote_claim` | `port`, `pid` | After a standby zygote is activated for an Egg |
+| `egg_hatch_error` | `err` | `spawnProcess`/pool hatch/zygote activation returns an error during a request-triggered hatch |
 | `egg_hibernate` | `epoch` | Reaped process exited `0` while slot state was `hibernating` |
-| `egg_crash` | `pid` | Reaped process did not exit cleanly while `hibernating`, or exited from `warm`/`hatching` |
+| `egg_crash` | `pid` | Reaped Egg/worker process did not exit cleanly while `hibernating`, or exited from `warm`/`hatching` |
+| `egg_lease_fenced` | `reason` (`ttl_expired` or `cas_conflict`) | Remote S3 lease TTL expired or renewal lost CAS; the Egg slot is fenced |
 | `s3_push_error` | `err` | Post-hibernation snapshot upload failed |
-| `s3_backup` | `epoch` | Periodic backup upload succeeded |
-| `s3_backup_error` | `err` | Periodic backup upload failed |
-| `peer_forward` | `peer` (`"host:port"`) | Peer owner resolved and socket created for cross-node forward |
+| `s3_wal_backup` | `seq` | Periodic backup uploaded a WAL delta segment + manifest update |
+| `s3_backup` | `epoch` | Periodic full-snapshot backup upload succeeded |
+| `s3_backup_error` | `err` | Periodic full-snapshot backup upload failed |
+| `peer_forward` | `peer` (`"host:port"`) | Peer owner or region peer resolved and socket created for cross-node forward |
 | `app_deploy` | `reloading` | Deploy request accepted and reload flags applied |
 
 Implementation details:
 
 - Each event is formatted into a fixed 512-byte stack buffer. If the prefix or extra fields do not fit in JSONL mode, the event is silently dropped.
 - Daemon events are formatted as JSONL or pretty lines depending on `--log-format`, but Egg processes inherit the daemon's `stdout`/`stderr`. Any `console.log`/`console.error` output from `ff` or user code appears interleaved on `stderr` as plain text.
-- Bootstrapper errors use plain `console.error` messages such as `egg_boot: alarm error: ...`, `egg_boot: hibernate error: ...`, `egg_boot: checkpoint error: ...`.
+- Bootstrapper errors use plain `console.error` messages such as `egg_boot: alarm error: ...`, `egg_boot: hibernate error: ...`, `egg_boot: checkpoint error: ...`, `egg_boot: activate error: ...`.
 
 ## Prometheus Metrics (`GET /_eggs/metrics`)
 
@@ -70,19 +73,24 @@ Implementation details:
 | `eggs_active_conns` | gauge | In-use connection slots |
 | `eggs_active_alarms` | gauge | Active in-memory alarm table entries |
 | `eggs_requests_total` | counter | Successfully parsed HTTP requests (including auth failures, control routes, and `404`s) |
-| `eggs_spawns_total` | counter | Successful `ff` process spawns |
-| `eggs_hibernations_total` | counter | Clean hibernation exits (`exit 0` while state `hibernating`) |
-| `eggs_crashes_total` | counter | Reaped processes not counted as clean hibernations |
+| `eggs_spawns_total` | counter | Successful direct `ff` Egg spawns in `EggTable` (standby zygote/worker pool spawns are tracked separately) |
+| `eggs_hibernations_total` | counter | Clean hibernation completions (direct reaped `exit 0`, pool-mode slot hibernation, and migration flush) |
+| `eggs_crashes_total` | counter | Reaped Egg/worker processes not counted as clean hibernations |
 | `eggs_alarms_fired_total` | counter | Due alarms popped from the table, even if dispatch is skipped/fails |
 | `eggs_s3_pulls_total` | counter | Remote snapshots found and written during hatch |
-| `eggs_s3_pushes_total` | counter | Post-hibernation snapshot push attempts that reached upload (success, failure, or missing local `egg.db`) |
-| `eggs_s3_backups_total` | counter | Periodic backup calls where `pushSnapshot` returned without error (including a silent no-op if `egg.db` is missing locally) |
+| `eggs_s3_pushes_total` | counter | Post-hibernation/migration snapshot push attempts that reached upload (success, failure, or missing local `egg.db`) |
+| `eggs_s3_backups_total` | counter | Periodic backup successes: either a WAL delta upload + manifest update, or a full-snapshot push (including a silent no-op if `egg.db` is missing locally) |
 | `eggs_peer_forwards_total` | counter | Cross-node forward attempts after peer address resolve/socket init |
 | `eggs_deploys_total` | counter | Accepted deploy requests |
+| `eggs_evictions_total` | counter | LRU idle-Egg evictions triggered by `--max-active-eggs` |
+| `eggs_zygote_claims_total` | counter | Standby zygotes claimed and activated for an Egg |
+| `eggs_lease_fences_total` | counter | Eggs fenced due to S3 lease TTL expiry or CAS conflict |
+| `eggs_upstream_pool_hits_total` | counter | Upstream keep-alive socket acquisitions that returned a pooled socket |
+| `eggs_upstream_pool_misses_total` | counter | Upstream keep-alive acquisition attempts that found no matching `(port, epoch)` socket |
 
 ## Stats JSON (`GET /_eggs/stats`)
 
-Returns the same counters plus capacity fields and total connections/alarms:
+Returns the same core counters plus capacity fields and total connections/alarms (it does **not** include the newer perf/fencing counters above):
 
 ```json
 {
@@ -107,8 +115,8 @@ Field semantics:
 
 - `requests_total` increments after a request head parses successfully (including auth failures, `404`s, and control requests; parse errors do not increment it).
 - `s3_pulls_total` increments when a remote snapshot was found and written locally.
-- `s3_pushes_total` increments for each post-hibernate push attempt that reaches the upload call, including failed pushes (and when `egg.db` does not exist locally, since `pushSnapshot` returns silently).
-- `s3_backups_total` increments whenever `backupEgg`'s `pushSnapshot` call returns without error (including a silent no-op if `egg.db` does not exist locally).
+- `s3_pushes_total` increments for each post-hibernate/pool/migration push attempt that reaches the upload call, including failed pushes (and when `egg.db` does not exist locally, since `pushSnapshot` returns silently).
+- `s3_backups_total` increments whenever `backupEgg` either ships a WAL delta successfully or its full `pushSnapshot` call returns without error (including a silent no-op if `egg.db` does not exist locally).
 
 The response is formatted into a fixed 768-byte buffer.
 
@@ -133,16 +141,16 @@ Returns all non-free slots, including `hatching` and still-exiting `hibernating`
 ```
 
 - `state`: `hatching`, `warm`, or `hibernating`.
-- `port`: assigned loopback port (`--base-port + slot_index`).
-- `pid`: `0` before spawn or after process exit/clear.
+- `port`: assigned loopback port. Default process Eggs use `--base-port + slot_index`; zygote-activated Eggs keep their zygote port (`--base-port + 128 + zygote_slot`); pool-mode Eggs use their worker's port (`--base-port + 192 + worker_index`).
+- `pid`: `0` before spawn or after process exit/clear; in pool mode this is the shared worker PID.
 - `epoch`: remote lease epoch when S3 is enabled, otherwise local lease epoch.
-- `in_flight`: active proxied request/WebSocket count. Alarm dispatches and internal control calls do not increment it.
-- `pid`/`port`/`epoch` may be `0` while a hatch is still in progress, and `hibernating` entries remain visible until the process exits and the slot is reaped.
-- The list is assembled into a fixed 8 KB buffer, so very large numbers of slots may not all fit in one response.
+- `in_flight`: active proxied request/WebSocket/SSE count. Alarm dispatches and internal control calls do not increment it. Parked WS/SSE connections (after `--ws-hibernate-ms` idle) release their Egg reference, so `in_flight` can be `0` while the client socket remains open.
+- `pid`/`port`/`epoch` may be `0` while a hatch is still in progress, and `hibernating` entries remain visible until the process exits and the slot is reaped (pool-mode hibernate clears synchronously).
+- The list is assembled into a fixed 32 KB buffer, so very large numbers of slots may not all fit in one response.
 
 ## Rolling Deploys
 
-`POST /_eggs/deploy` and the `eggs deploy` CLI update an app entry path and mark/roll existing slots. See [Deploy New Code](../how-to/deploy-new-code.md) for the reload rules.
+`POST /_eggs/deploy` and the `eggs deploy` CLI update an app entry path and mark/roll existing slots; they also invalidate that app's standby zygotes and (in pool mode) workers. See [Deploy New Code](../how-to/deploy-new-code.md) for the reload rules.
 
 ## Related
 

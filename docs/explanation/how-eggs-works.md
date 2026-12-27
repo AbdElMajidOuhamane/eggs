@@ -1,6 +1,6 @@
 ---
 title: How eggs Works
-description: Understand the actor model, process isolation, per-Egg state, and lifecycle behind eggs.
+description: Understand the actor model, process/pool isolation, per-Egg state, hibernation, and lifecycle behind eggs.
 type: explanation
 ---
 
@@ -10,52 +10,58 @@ type: explanation
 
 ## The Actor Model
 
-In a traditional stateless backend, every request hits a shared server and contends on a shared database. `eggs` turns a Fairyfly module (`export default { fetch(req, ctx) }`) into **on-demand, OS-isolated, scale-to-zero stateful actors** — one per `(app, id)`:
+In a traditional stateless backend, every request hits a shared server and contends on a shared database. `eggs` turns a Fairyfly module (`export default { fetch(req, ctx) }`) into **on-demand, OS-isolated, scale-to-zero stateful actors** — one per `(app, id)` in the default process mode:
 
 ```text
-Client (HTTP / WebSocket)
+Client (HTTP / WebSocket / SSE)
    │
    ▼
 eggs daemon (Zig + libxev, < 1 MB)
    ├── /eggs/<id>/... or /apps/<app>/eggs/<id>/... or X-Egg-Id header
+   ├── Blocks /__eggs/* on Egg routes; strips client internal-token headers
    ├── Checks local EggTable (and remote S3 lease.json if configured)
    │     ├── Active lease owned by peer? ──▶ Forwards request to peer
-   │     ├── Cold? ────────────────────────▶ Optional S3 pull, spawns ff,
+   │     ├── Cold? ────────────────────────▶ Optional S3 snapshot/WAL pull,
+   │     │                                    evict LRU if max-active-eggs,
+   │     │                                    claim zygote/pool worker or spawn ff,
    │     │                                    1 ms hatch_timer readiness probe
-   │     └── Warm? ────────────────────────▶ Proxies HTTP / streams / tunnels WS
+   │     ├── Warm? ────────────────────────▶ Proxies HTTP (upstream keep-alive pool)
+   │     │                                    / streams / tunnels WS (or parks idle WS/SSE)
+   │     └── Cold with region hint? ───────▶ Forwards to region peer / lease owner
    │
    ▼
-Isolated ff process (127.0.0.1:<port>)
+Isolated ff process (127.0.0.1:<port>) — or shared worker with --isolation=pool
    ├── runtime/egg_boot.js opens <data_dir>/.../eggs/<id>/egg.db (WAL + NORMAL)
    ├── Permissions/caps: --allow-read/write/net/env, --max-heap, --max-stack,
-   │   --cpu-budget, --max-log-bytes, --max-connections, Linux --simple-sandbox
+   │   --cpu-budget, --max-log-bytes, --max-connections, optional --worker-heap,
+   │   --wall-timeout, --deny-net, Linux --simple-sandbox
    └── On idle/control hibernate: optional onHibernate,
        PRAGMA wal_checkpoint(TRUNCATE), db.close(), exit 0
-       Then daemon optionally uploads egg.db and marks remote lease hibernated
+       Then daemon optionally snapshots to S3, resets WAL manifest, releases lease
 ```
 
-The key idea is that **identity is the unit of state and isolation**. An Egg ID — a user, chat room, tenant, workflow, or AI agent — maps to one dedicated `ff` process and one private SQLite file. Requests for different IDs never share process memory or database state, and Eggs that are not being used consume no RAM.
+The key idea is that **identity is the unit of state and isolation**. An Egg ID — a user, chat room, tenant, workflow, or AI agent — maps to one dedicated `ff` process (default) and one private SQLite file. Requests for different IDs never share process memory or database state, and Eggs that are not being used consume no RAM. With opt-in `--isolation=pool`, multiple Eggs share bounded `ff` worker processes with per-Egg `ctx`/SQLite contexts, trading process isolation for multiplexing.
 
 ## Core Capabilities
 
-- **Process-level isolation**: Each active Egg runs in its own `ff` OS process (QuickJS-ng) with deny-by-default permissions, resource caps, `FF_WATCH_PARENT` orphan cleanup, and Linux Landlock + seccomp-bpf (`--simple-sandbox`, enabled by default on Linux).
-- **Per-Egg SQLite database**: Every Egg gets its own `egg.db` opened in `WAL` mode (`synchronous = NORMAL`); state survives hibernation and syncs to S3/R2 when configured.
-- **HTTP, streaming & WebSockets**: Proxies HTTP/1.1 with `Content-Length` bodies up to 4 MB, streams arbitrary-size responses through fixed 32 KB/64 KB buffers, and tunnels WebSocket upgrades bidirectionally.
-- **Alarms**: `ctx.setAlarm(delayMs)` writes `<egg_dir>/alarm.txt`; the 100 ms sweep syncs and fires due alarms (max 16 per sweep), hatching cold Eggs for due alarms.
-- **Automatic hibernation**: Idle warm Eggs (`in_flight == 0` for `--idle-ms`, or manual hibernate) checkpoint, close SQLite, and exit `0` (saving 100% of RAM).
-- **Multi-app, multi-node & operations**: Up to 16 apps (`--entry` + up to 15 `--app` flags), S3/R2 CAS leases + snapshots, peer forwarding, rolling `eggs deploy`, TTY-aware pretty or JSONL logs (`--log-format`), and Prometheus metrics.
+- **Process-level isolation**: By default each active Egg runs in its own `ff` OS process (QuickJS-ng) with deny-by-default permissions, resource caps, `FF_WATCH_PARENT` orphan cleanup, a random per-process internal token, and Linux Landlock + seccomp-bpf (`--simple-sandbox`, enabled by default on Linux). Optional `--zygote-pool` pre-warms standby `ff` processes per app for fast activation; optional `--isolation=pool --pool-workers N` multiplexes Eggs across shared workers.
+- **Per-Egg SQLite database**: Every Egg gets its own `egg.db` opened in `WAL` mode (`synchronous = NORMAL`); state survives hibernation and syncs to S3/R2 when configured (snapshots, incremental WAL segments/manifests, and remote alarms).
+- **HTTP, streaming, WebSockets & SSE**: Proxies HTTP/1.1 with `Content-Length` bodies up to 4 MB, streams arbitrary-size responses through fixed buffers, reuses upstream Egg keep-alive sockets for framed responses, and tunnels WebSocket upgrades bidirectionally. `--ws-hibernate-ms` parks idle WS/SSE connections locally (WS pong, SSE keepalive comments) so Eggs can hibernate and reconnect on wake.
+- **Alarms**: `ctx.setAlarm(delayMs)` writes `<egg_dir>/alarm.txt`; the 100 ms sweep syncs and fires due alarms (max 16 per sweep), hatching cold Eggs for due alarms. With S3 enabled, control-API alarms can be replicated to `alarm.json` and discovered via a periodic `ListObjectsV2` scan.
+- **Automatic hibernation & eviction**: Idle warm Eggs (`in_flight == 0` for `--idle-ms`, manual hibernate, LRU eviction above `--max-active-eggs`, deploy reload, or migration) checkpoint, close SQLite, and exit `0` (saving 100% of RAM).
+- **Multi-app, multi-node & operations**: Up to 16 apps (`--entry` + up to 15 `--app` flags), S3/R2 CAS leases with TTL renewal/fencing + snapshots/WAL, peer forwarding and region affinity (`--region`, `--region-peer`), live migration endpoint, rolling `eggs deploy`, TTY-aware pretty or JSONL logs (`--log-format`), and Prometheus metrics.
 
 ## Lifecycle at a Glance
 
-An Egg moves through three visible slot states:
+An Egg moves through three visible non-free slot states:
 
-- **`hatching`** — the daemon has allocated a slot and is spawning `ff`; requests wait for the loopback port (up to `HATCH_TIMEOUT_MS`).
-- **`warm`** — the process is running and requests are proxied to it. Active requests and open WebSockets count as `in_flight`.
-- **`hibernating`** — shutdown was requested; the Egg runs `onHibernate`, checkpoints SQLite, and exits. The slot is reaped by the 100 ms sweep, and the next request hatches a fresh process from the persisted database.
+- **`hatching`** — the daemon has allocated a slot and is spawning/activating `ff` (or waiting for its pool worker); requests wait for the readiness probe (up to `HATCH_TIMEOUT_MS`).
+- **`warm`** — the process/context is running and requests are proxied to it. Active requests, WebSockets, and SSE streams count as `in_flight`; idle WS/SSE connections can be parked by `--ws-hibernate-ms`.
+- **`hibernating`** — shutdown was requested; the Egg runs `onHibernate`, checkpoints SQLite, and exits. The slot is reaped by the 100 ms sweep (or released synchronously in pool mode), and the next request hatches a fresh process/context from the persisted database.
 
-When S3 sync is configured, hatching also acquires a conditional remote lease and may forward to the node that owns the Egg; hibernation uploads the SQLite snapshot and releases the lease. Those mechanics are explained in [S3 Leases and Snapshots](s3-leases-and-snapshots.md). Alarm sweeping and delivery are explained in [Alarm Lifecycle](alarm-lifecycle.md).
+When `--max-active-eggs` is reached, a new hatch first evicts the least-recently-active idle warm Egg to keep memory bounded. When S3 sync is configured, hatching also acquires a conditional lease with a TTL, renews it while warm, and may forward to the node that owns the Egg; hibernation uploads the SQLite snapshot, resets the WAL manifest, and releases the lease. Those mechanics are explained in [S3 Leases and Snapshots](s3-leases-and-snapshots.md). Alarm sweeping, remote discovery, and delivery are explained in [Alarm Lifecycle](alarm-lifecycle.md).
 
-For the daemon's internal data structures (`ConnState`, SoA tables, fixed-capacity invariants), see [ARCHITECTURE.md](../../ARCHITECTURE.md).
+For the daemon's internal data structures (`ConnState`, SoA tables, upstream keep-alive pool, WS/SSE parking, fixed-capacity invariants), see [ARCHITECTURE.md](../../ARCHITECTURE.md).
 
 ## Related
 

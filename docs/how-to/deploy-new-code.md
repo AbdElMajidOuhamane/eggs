@@ -28,6 +28,7 @@ eggs deploy \
 - `eggs deploy` sends `POST /_eggs/deploy?app=<app>&entry=<entry>` without URL-encoding. The daemon validates `entry` against its **own** current working directory.
 - Only `http://` targets are accepted by the CLI.
 - `app` defaults to `default`; unknown valid app names are registered until `MAX_APPS` (16 total including default) is reached.
+- Standby zygotes for the app are invalidated immediately, and in `--isolation=pool` the app's worker processes are invalidated so new requests load the new entry.
 - Reload behavior for the target app's non-free slots:
   - **Warm + `in_flight == 0`**: immediately transitioned to `hibernating` and sent `/__eggs/hibernate`.
   - **Warm + `in_flight > 0`**: marked `reload_pending`; it hibernates when in-flight requests (including open WebSockets) drain to `0`, and the next request re-hatches with the new entry path.
@@ -36,7 +37,7 @@ eggs deploy \
 
 ## 3. Verify the Rollout
 
-Watch the daemon logs for `app_deploy` and `egg_hibernate`, or scrape metrics:
+Watch the daemon logs for `app_deploy`, `egg_zygote_claim`, and `egg_hibernate`, or scrape metrics:
 
 ```sh
 curl -s -H "Authorization: Bearer my-secret" http://127.0.0.1:8787/_eggs/metrics | grep eggs_deploys_total
@@ -49,6 +50,7 @@ curl -s -H "Authorization: Bearer my-secret" http://127.0.0.1:8787/_eggs/metrics
 - `--entry` is validated by the **daemon** relative to the daemon's CWD; a path that only exists on the CLI machine returns `404 {"error":"entry file not found"}`.
 - The CLI rejects `https://` targets. Put TLS termination in front and deploy over a local HTTP tunnel or loopback if needed.
 - Query parameters are not URL-encoded or decoded. Avoid `&`, spaces, and other URL-special characters in entry paths sent via deploy.
+- Deploy is a mutating control route: without `--admin-token` it is only allowed when the daemon binds to a loopback host and rejects cross-origin browser requests with `403`.
 
 ## Related
 

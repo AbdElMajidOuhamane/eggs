@@ -42,7 +42,7 @@ Use the control API when you want a process outside the Egg to schedule or cance
 # Schedule an alarm 500 ms from now on app "chat", Egg "room-1"
 curl -s -X POST "http://127.0.0.1:8787/_eggs/apps/chat/alarm/room-1?in_ms=500"
 
-# Cancel it, removing both the in-memory entry and alarm.txt
+# Cancel it, removing the in-memory entry, alarm.txt, and remote alarm.json
 curl -s -X DELETE "http://127.0.0.1:8787/_eggs/apps/chat/alarm/room-1"
 ```
 
@@ -53,19 +53,21 @@ curl -s -X POST "http://127.0.0.1:8787/_eggs/alarm/alpha?in_ms=500"
 curl -s -X DELETE "http://127.0.0.1:8787/_eggs/alarm/alpha"
 ```
 
-Missing, invalid, or negative `in_ms` is treated as `0` (fire immediately). When `--admin-token` is set, these routes require `Authorization: Bearer <secret>`.
+Missing, invalid, or negative `in_ms` is treated as `0` (fire immediately); values are capped at 365 days (`MAX_ALARM_DELAY_MS`). When `--admin-token` is set, these routes require `Authorization: Bearer <secret>`. Without a token, mutating control routes require a loopback bind host and reject cross-origin browser requests with `403`.
+
+When S3 is configured, the control API also writes/deletes `/<bucket>/eggs/<app>/<id>/alarm.json`; other nodes can discover it via the `--alarm-scan-ms` `ListObjectsV2` scan.
 
 **Success check:** the `POST` response contains `fire_at_ms`; the `DELETE` response contains `canceled`.
 
 ## 3. Cancel from JavaScript
 
-`ctx.cancelAlarm()` deletes `<egg_dir>/alarm.txt`. Use the control API `DELETE` if the 100 ms sweep has already observed the file, because `cancelAlarm()` does not remove the in-memory `AlarmTable` entry — see [Alarm Lifecycle](../explanation/alarm-lifecycle.md#persistence-and-cancellation).
+`ctx.cancelAlarm()` deletes `<egg_dir>/alarm.txt`. Use the control API `DELETE` if the 100 ms sweep has already observed the file, because `cancelAlarm()` does not remove the in-memory `AlarmTable` entry (or any S3 `alarm.json`) — see [Alarm Lifecycle](../explanation/alarm-lifecycle.md#persistence-s3-replication-and-cancellation).
 
 ## Caveats
 
 - Alarms don't fire while an Egg is in the `hibernating` state; the due alarm is discarded.
 - Dispatch is at-most-once, and at most 16 due alarms are processed per 100 ms sweep.
-- Alarms are not replicated to S3. Control-API alarms for never-hatched Eggs are memory-only and lost on daemon restart.
+- S3 `alarm.json` replication is driven by the control API (not `ctx.setAlarm`) and remote discovery is bounded (32 keys per scan). Without S3, control-API alarms for never-hatched Eggs are memory-only and lost on daemon restart.
 
 See [Alarm Lifecycle](../explanation/alarm-lifecycle.md) for the full mechanism and [Troubleshooting](troubleshoot.md#alarms) for failure modes.
 
