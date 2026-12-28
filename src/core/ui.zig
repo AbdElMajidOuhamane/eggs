@@ -425,6 +425,26 @@ test "ui resolvePretty" {
     try std.testing.expect(!resolvePretty(.json, true));
 }
 
+test "ui formatBanner color pool multi-app and egg_crash badge" {
+    var cfg: config.Config = .{
+        .isolation = .pool,
+        .admin_token = "tok",
+        .app_count = 2,
+    };
+    cfg.apps[0] = .{ .name = "default", .entry_path = "a.js" };
+    cfg.apps[1] = .{ .name = "chat", .entry_path = "b.js" };
+
+    var buf: [1024]u8 = undefined;
+    const banner = formatBanner(&buf, cfg, "kqueue", true);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "(+1 more)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "per-app eggs directory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "admin token enabled") != null);
+
+    var ev_buf: [512]u8 = undefined;
+    const ev = formatEventPretty(&ev_buf, 1000, "egg_crash", "default", "a1", "\"pid\":123", true);
+    try std.testing.expect(std.mem.indexOf(u8, ev, "CRASH") != null);
+}
+
 test "ui formatBanner and formatShutdown" {
     var cfg: config.Config = .{};
     cfg.initDefaultApp();

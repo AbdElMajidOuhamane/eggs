@@ -1183,4 +1183,13 @@ test "s3 SSRF ip filter, host validation, and etag sanitization" {
         StorageError.HttpError,
         buildS3RequestHead(&head_buf, cfg, ep, "PUT", "/b/k", "", "bad\r\netag", null),
     );
+
+    const reg_json = "{\"epoch\":2,\"node\":\"node-1\",\"addr\":\"10.0.0.5:8787\",\"region\":\"eu-west\",\"state\":\"active\",\"expires_ms\":99999}";
+    const reg_peer = checkPeerOwner(reg_json, "node-2", 1000) orelse return error.ExpectedPeer;
+    try std.testing.expectEqualStrings("eu-west", reg_peer.regionSlice());
+
+    const sock_fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    try std.testing.expect(sock_fd >= 0);
+    defer _ = std.c.close(sock_fd);
+    setSocketTimeouts(sock_fd, 2);
 }

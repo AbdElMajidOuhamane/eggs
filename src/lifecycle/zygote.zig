@@ -388,3 +388,76 @@ test "zygote pool allocate, ready_fd signal, claim, invalidate" {
     try std.testing.expectEqual(ZygoteState.free, zp.states[s1]);
     zp.checkInvariants();
 }
+
+test "zygote probeZygoteHealth ready, timeout, and ready_fd cleanup" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const listen_fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_fd >= 0);
+    defer _ = std.c.close(listen_fd);
+    storage.setSocketTimeouts(listen_fd, 2);
+
+    var sin: std.posix.sockaddr.in = .{
+        .family = std.posix.AF.INET,
+        .port = 0,
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        .zero = @splat(0),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&sin), @sizeOf(std.posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 4));
+    var sin_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&sin), &sin_len));
+    const port: u16 = std.mem.bigToNative(u16, sin.port);
+
+    const token: [32]u8 = @splat('z');
+    const ServerCtx = struct {
+        fd: std.posix.socket_t,
+        tok: [32]u8,
+        fn run(ctx: @This()) void {
+            const cfd = std.c.accept(ctx.fd, null, null);
+            if (cfd < 0) return;
+            defer _ = std.c.close(cfd);
+            storage.setSocketTimeouts(cfd, 2);
+            var req_buf: [256]u8 = undefined;
+            _ = std.c.read(cfd, &req_buf, req_buf.len);
+            var resp_buf: [160]u8 = undefined;
+            const resp = std.fmt.bufPrint(
+                &resp_buf,
+                "HTTP/1.1 200 OK\r\nContent-Length: 35\r\nConnection: close\r\n\r\nok:{s}",
+                .{&ctx.tok},
+            ) catch return;
+            _ = std.c.write(cfd, resp.ptr, resp.len);
+        }
+    };
+    const thr = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .fd = listen_fd, .tok = token }});
+    defer thr.join();
+
+    var zp: ZygotePool = .{};
+    zp.init();
+    const s0 = zp.allocateSlot(0, 19000, 100).?;
+    zp.ports[s0] = port;
+    zp.tokens[s0] = token;
+    var fds0: [2]std.posix.fd_t = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds0));
+    defer _ = std.c.close(fds0[1]);
+    setNonBlocking(fds0[0]);
+    zp.ready_fds[s0] = fds0[0];
+
+    zp.pollReady(io, 110);
+    try std.testing.expectEqual(ZygoteState.ready, zp.states[s0]);
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), zp.ready_fds[s0]);
+
+    // Closed port + expired hatch timeout clears slot and closes ready_fd.
+    const s1 = zp.allocateSlot(0, 19000, 0).?;
+    var fds1: [2]std.posix.fd_t = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds1));
+    defer _ = std.c.close(fds1[1]);
+    setNonBlocking(fds1[0]);
+    zp.ready_fds[s1] = fds1[0];
+    zp.ports[s1] = 1; // unreachable immediately on loopback
+    zp.pollReady(io, config.HATCH_TIMEOUT_MS + 10);
+    try std.testing.expectEqual(ZygoteState.free, zp.states[s1]);
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), zp.ready_fds[s1]);
+}

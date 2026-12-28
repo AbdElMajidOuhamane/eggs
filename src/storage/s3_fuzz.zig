@@ -37,7 +37,7 @@ const addrs = [_][]const u8{
 };
 
 const lease_jsons = [_][]const u8{
-    "{\"epoch\":3,\"node\":\"node-1\",\"addr\":\"127.0.0.1:18787\",\"state\":\"active\"}",
+    "{\"epoch\":3,\"node\":\"node-1\",\"addr\":\"127.0.0.1:18787\",\"region\":\"eu-west\",\"state\":\"active\"}",
     "{\"epoch\":99,\"node\":\"node-2\",\"addr\":\"10.0.0.5:8787\",\"state\":\"hibernated\"}",
     "{\"epoch\":   42,\"node\":\"node-3\",\"addr\":\"badaddr\",\"state\":\"active\"}",
     "{\"epoch\":abc,\"state\":\"active\"}",

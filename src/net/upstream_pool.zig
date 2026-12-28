@@ -177,4 +177,13 @@ test "UpstreamPool acquire, release, epoch mismatch, closeForPort, and sweepExpi
     // closeForPort drops remaining socket.
     pool.closeForPort(19001);
     try std.testing.expectEqual(@as(u16, 0), pool.count);
+
+    // closeAll releases any remaining open sockets.
+    var p3: [2]std.posix.fd_t = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&p3));
+    defer _ = std.c.close(p3[1]);
+    pool.release(19002, 3, xev.TCP.initFd(p3[0]), 600);
+    try std.testing.expectEqual(@as(u16, 1), pool.count);
+    pool.closeAll();
+    try std.testing.expectEqual(@as(u16, 0), pool.count);
 }

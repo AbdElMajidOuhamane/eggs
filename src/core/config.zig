@@ -608,4 +608,10 @@ test "parseArgs allow-peer and max-stored-eggs" {
     const def_cfg = try parseArgs(&def_args);
     try std.testing.expectEqual(@as(u32, 0), def_cfg.max_stored_eggs);
     try std.testing.expect(def_cfg.isPeerAllowed("10.0.0.2", 8787));
+
+    const ws_args = [_][]const u8{ "eggs", "--ws-hibernate-ms=5000" };
+    const ws_cfg = try parseArgs(&ws_args);
+    try std.testing.expectEqual(@as(i64, 5000), ws_cfg.ws_hibernate_idle_ms);
+    const bad_ws = [_][]const u8{ "eggs", "--ws-hibernate-ms=-1" };
+    try std.testing.expectError(ParseError.InvalidValue, parseArgs(&bad_ws));
 }

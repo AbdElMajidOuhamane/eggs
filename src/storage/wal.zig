@@ -292,6 +292,10 @@ test "wal header, frame checksums, delta extraction, manifest round-trip" {
     try std.testing.expectEqual(@as(u32, 3), parsed.wal_seq);
     try std.testing.expectEqual(@as(u32, 12), parsed.frame_count);
     try std.testing.expectEqual(@as(u32, 4096), parsed.page_size);
+
+    try std.testing.expectError(WalError.InvalidManifest, parseManifest("{\"base_epoch\":1}"));
+    try std.testing.expectError(WalError.InvalidManifest, parseManifest("{\"base_epoch\":1,\"wal_seq\":2}"));
+    try std.testing.expectError(WalError.InvalidManifest, parseManifest("{\"base_epoch\":1,\"wal_seq\":2,\"frame_count\":3}"));
 }
 
 test "wal validateLocalWal and removeLocalWalFiles" {
@@ -317,10 +321,22 @@ test "wal validateLocalWal and removeLocalWalFiles" {
     const hck = walChecksum(wal_buf[0..24], false, 0, 0);
     std.mem.writeInt(u32, wal_buf[24..28], hck[0], .big);
     std.mem.writeInt(u32, wal_buf[28..32], hck[1], .big);
-    _ = buildTestWalFrame(wal_buf[WAL_HEADER_SIZE..], page_size, 1, 1, 0x11223344, 0x55667788, hck[0], hck[1], 0xCC);
+    const fck = buildTestWalFrame(wal_buf[WAL_HEADER_SIZE..], page_size, 1, 1, 0x11223344, 0x55667788, hck[0], hck[1], 0xCC);
 
     try writeWalSegment(io, db_path, &wal_buf, true);
     try std.testing.expectEqual(@as(?usize, wal_buf.len), validateLocalWal(io, std.testing.allocator, db_path));
+
+    // Append a second valid frame segment and verify combined validation.
+    var frame2: [frame_sz]u8 = undefined;
+    _ = buildTestWalFrame(&frame2, page_size, 2, 2, 0x11223344, 0x55667788, fck[0], fck[1], 0xDD);
+    try writeWalSegment(io, db_path, &frame2, false);
+    try std.testing.expectEqual(@as(?usize, wal_buf.len + frame2.len), validateLocalWal(io, std.testing.allocator, db_path));
+
+    // Mismatched salt stops inspectWal at 0 frames.
+    var bad_salt = wal_buf;
+    std.mem.writeInt(u32, bad_salt[WAL_HEADER_SIZE + 8 ..][0..4], 0xdeadbeef, .big);
+    const s_salt = try inspectWal(&bad_salt);
+    try std.testing.expectEqual(@as(u32, 0), s_salt.valid_frames);
 
     // Trailing corrupt byte must cause validation to fail.
     wal_buf[wal_buf.len - 1] ^= 0x01;

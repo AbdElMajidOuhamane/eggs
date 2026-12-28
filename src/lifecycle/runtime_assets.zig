@@ -559,4 +559,8 @@ test "resolveFfBinWithEnv verifies ff --version and skips bad candidates" {
         error.FfNotFound,
         resolveFfBinWithEnv(io, root ++ "/nope/ff", true, root ++ "/path_ok", root ++ "/home", null, &out, &old_ver),
     );
+    try std.testing.expectError(
+        error.FfNotFairyfly,
+        resolveFfBinWithEnv(io, "ff", true, root ++ "/path_other", root ++ "/home", root ++ "/sibling", &out, &old_ver),
+    );
 }

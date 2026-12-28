@@ -895,7 +895,58 @@ test "parseRequest rejects invalid methods, control chars, traversal, and obfusc
     }
     try std.testing.expect(isInternalPath("//__eggs/health"));
     try std.testing.expect(isInternalPath("/%5f%5feggs/activate"));
+    try std.testing.expect(isInternalPath("/%5F%5Feggs/health"));
     try std.testing.expect(isInternalPath("/__EGGS/hibernate"));
     try std.testing.expect(!isInternalPath("/__rpc"));
     try std.testing.expect(!isInternalPath("/__eggs_ok"));
+
+    // Header validation, SSE/WS/Origin headers, migrate routes, invalid egg IDs, and small buffer error.
+    try std.testing.expect(parseResponseHead("HTTP/1.1 200 OK\r\nX-Bad: \x01\r\n\r\n", false) == .invalid);
+
+    const hdr_req =
+        "GET /eggs/alpha/ws HTTP/1.1\r\n" ++
+        "Host: 127.0.0.1\r\n" ++
+        "Origin: https://example.com\r\n" ++
+        "Accept: text/event-stream\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    switch (parseRequest(hdr_req)) {
+        .ok => |p| {
+            try std.testing.expect(p.has_origin);
+            try std.testing.expect(p.wants_sse);
+            try std.testing.expectEqualStrings("dGhlIHNhbXBsZSBub25jZQ==", p.ws_key.?);
+        },
+        else => return error.ExpectedOk,
+    }
+
+    switch (parseRequest("POST /_eggs/migrate/alpha?to=eu HTTP/1.1\r\nHost: x\r\n\r\n")) {
+        .ok => |p| try std.testing.expect(p.route == .migrate),
+        else => return error.ExpectedOk,
+    }
+    switch (parseRequest("POST /_eggs/migrate/bad!id HTTP/1.1\r\nHost: x\r\n\r\n")) {
+        .ok => |p| try std.testing.expect(p.route == .not_found),
+        else => return error.ExpectedOk,
+    }
+    switch (parseRequest("POST /_eggs/apps/chat/migrate/room1?to=eu HTTP/1.1\r\nHost: x\r\n\r\n")) {
+        .ok => |p| try std.testing.expect(p.route == .migrate),
+        else => return error.ExpectedOk,
+    }
+    switch (parseRequest("POST /_eggs/apps/chat/migrate/bad!id HTTP/1.1\r\nHost: x\r\n\r\n")) {
+        .ok => |p| try std.testing.expect(p.route == .not_found),
+        else => return error.ExpectedOk,
+    }
+    switch (parseRequest("GET /eggs/bad!id/foo HTTP/1.1\r\nHost: x\r\n\r\n")) {
+        .ok => |p| try std.testing.expect(p.route == .not_found),
+        else => return error.ExpectedOk,
+    }
+
+    var tiny: [16]u8 = undefined;
+    const pool_req = "POST /eggs/alpha/inc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    const parsed_pool = switch (parseRequest(pool_req)) {
+        .ok => |p| p,
+        else => return error.ExpectedOk,
+    };
+    try std.testing.expectError(
+        error.BufferTooSmall,
+        buildPoolForwardRequestMode(&tiny, parsed_pool, pool_req, "/tmp/a", true),
+    );
 }
