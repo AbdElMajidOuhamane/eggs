@@ -83,12 +83,22 @@ if (mod.websocket) {
   serveOpts.websocket = typeof mod.websocket === "function" ? mod.websocket(ctx) : mod.websocket;
 }
 
+function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 function isInternalAuthorized(headers) {
   if (!headers) return false;
   const tok = typeof headers.get === "function"
     ? headers.get("x-eggs-internal-token")
     : (headers["x-eggs-internal-token"] ?? headers["X-Eggs-Internal-Token"]);
-  return tok === internalToken;
+  return constantTimeEqual(tok, internalToken);
 }
 
 if (isStandby && process.env.FF_READY_FD) {
