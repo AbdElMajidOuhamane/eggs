@@ -207,10 +207,80 @@ fn isValidHeaderValue(val: []const u8) bool {
     return true;
 }
 
+fn isValidMethod(method: []const u8) bool {
+    if (method.len == 0 or method.len > 32) return false;
+    return isValidHeaderName(method);
+}
+
+fn hexDigitValue(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+fn percentDecodeBounded(input: []const u8, out: []u8) ?[]const u8 {
+    var i: usize = 0;
+    var w: usize = 0;
+    while (i < input.len) {
+        if (w >= out.len) return null;
+        if (input[i] == '%') {
+            if (i + 2 >= input.len) return null;
+            const hi = hexDigitValue(input[i + 1]) orelse return null;
+            const lo = hexDigitValue(input[i + 2]) orelse return null;
+            out[w] = (hi << 4) | lo;
+            i += 3;
+        } else {
+            out[w] = input[i];
+            i += 1;
+        }
+        w += 1;
+    }
+    return out[0..w];
+}
+
+fn isValidRequestTarget(target: []const u8) bool {
+    if (target.len == 0 or target[0] != '/') return false;
+    for (target) |c| {
+        if (c < 0x21 or c >= 0x7f) return false;
+    }
+    const q = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
+    const raw_path = target[0..q];
+    var it = std.mem.splitScalar(u8, raw_path, '/');
+    var dec_buf: [128]u8 = undefined;
+    var segs: usize = 0;
+    while (it.next()) |seg| {
+        segs += 1;
+        if (segs > 256) return false;
+        if (std.mem.eql(u8, seg, "..")) return false;
+        if (std.mem.indexOfScalar(u8, seg, '%') != null) {
+            const dec = percentDecodeBounded(seg, &dec_buf) orelse return false;
+            for (dec) |dc| {
+                if (dc == 0 or dc < 0x20 or dc == 0x7f) return false;
+            }
+            if (std.mem.eql(u8, dec, "..")) return false;
+        }
+    }
+    return true;
+}
+
 fn isInternalPath(path: []const u8) bool {
-    return std.mem.eql(u8, path, "/__eggs") or
-        std.mem.startsWith(u8, path, "/__eggs/") or
-        std.mem.startsWith(u8, path, "/__eggs?");
+    const q = std.mem.indexOfScalar(u8, path, '?') orelse path.len;
+    const raw = path[0..q];
+    var dec_buf: [128]u8 = undefined;
+    const decoded = if (std.mem.indexOfScalar(u8, raw, '%') != null)
+        percentDecodeBounded(raw, &dec_buf) orelse return true
+    else
+        raw;
+
+    var start: usize = 0;
+    while (start + 1 < decoded.len and decoded[start] == '/' and decoded[start + 1] == '/') : (start += 1) {}
+    const norm = decoded[start..];
+    if (norm.len < "/__eggs".len) return false;
+    if (!std.ascii.eqlIgnoreCase(norm[0.."/__eggs".len], "/__eggs")) return false;
+    return norm.len == "/__eggs".len or norm["/__eggs".len] == '/';
 }
 
 fn parseHeaderLine(line: []const u8, st: *HeaderState) bool {
@@ -268,13 +338,13 @@ pub fn parseRequest(buf: []const u8) ParseResult {
 
     const sp1 = std.mem.indexOfScalar(u8, req_line, ' ') orelse return .invalid;
     const method = req_line[0..sp1];
-    if (method.len == 0) return .invalid;
+    if (!isValidMethod(method)) return .invalid;
 
     const rest = req_line[sp1 + 1 ..];
     const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse return .invalid;
     const target = rest[0..sp2];
     const version = rest[sp2 + 1 ..];
-    if (target.len == 0 or !std.mem.startsWith(u8, version, "HTTP/1.")) return .invalid;
+    if (!isValidRequestTarget(target) or !std.mem.startsWith(u8, version, "HTTP/1.")) return .invalid;
 
     var st: HeaderState = .{ .keep_alive = std.mem.eql(u8, version, "HTTP/1.1") };
     var pos: usize = line_end + 2;
@@ -799,4 +869,33 @@ test "parseResponseHead framing, keep-alive, chunked, SSE, and errors" {
     var out: [512]u8 = undefined;
     const kn = try buildForwardRequestMode(&out, parsed, ka_req, true);
     try std.testing.expect(std.mem.indexOf(u8, out[0..kn], "Connection: keep-alive\r\n") != null);
+}
+
+test "parseRequest rejects invalid methods, control chars, traversal, and obfuscated internal paths" {
+    try std.testing.expect(parseRequest("BAD\x01 /eggs/a/ HTTP/1.1\r\nHost: x\r\n\r\n") == .invalid);
+    try std.testing.expect(parseRequest("GET http://127.0.0.1:8787/_eggs/health HTTP/1.1\r\nHost: x\r\n\r\n") == .invalid);
+    try std.testing.expect(parseRequest("GET /eggs/a/\x01 HTTP/1.1\r\nHost: x\r\n\r\n") == .invalid);
+    try std.testing.expect(parseRequest("GET /eggs/a/../b HTTP/1.1\r\nHost: x\r\n\r\n") == .invalid);
+    try std.testing.expect(parseRequest("GET /eggs/a/%2e%2e/b HTTP/1.1\r\nHost: x\r\n\r\n") == .invalid);
+    try std.testing.expect(parseRequest("GET /eggs/a/%zz HTTP/1.1\r\nHost: x\r\n\r\n") == .invalid);
+
+    const obf_cases = [_][]const u8{
+        "GET /eggs/a//__eggs/health HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /eggs/a/%5f%5feggs/activate HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /eggs/a/__EGGS/health HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /eggs/a/%2f__eggs/health HTTP/1.1\r\nHost: x\r\n\r\n",
+    };
+    for (obf_cases) |raw| {
+        const res = parseRequest(raw);
+        switch (res) {
+            .ok => |p| try std.testing.expect(p.route == .not_found),
+            .invalid => {},
+            else => return error.ExpectedBlocked,
+        }
+    }
+    try std.testing.expect(isInternalPath("//__eggs/health"));
+    try std.testing.expect(isInternalPath("/%5f%5feggs/activate"));
+    try std.testing.expect(isInternalPath("/__EGGS/hibernate"));
+    try std.testing.expect(!isInternalPath("/__rpc"));
+    try std.testing.expect(!isInternalPath("/__eggs_ok"));
 }
