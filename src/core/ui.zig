@@ -262,6 +262,7 @@ pub fn printUsage(color: bool) void {
             "  --ws-hibernate-ms <ms>    Hibernate idle WS/SSE eggs after ms (default: 0 = off)\n" ++
             "  --zygote-pool <n>         Pre-warmed standby ff zygotes per app (default: 0, max: 32)\n" ++
             "  --max-active-eggs <n>     Max active eggs before LRU eviction (default: 128)\n" ++
+            "  --max-stored-eggs <n>     Max stored egg directories per app (default: 0 = unlimited)\n" ++
             "  --isolation <mode>        process (default) or pool (multiplexed workers)\n" ++
             "  --pool-workers <n>        Workers per app in pool mode (default: 4, max: 16)\n" ++
             "  --backup-ms <ms>          Periodic S3 WAL backup interval (default: 0 = hibernate-only)\n" ++
@@ -282,6 +283,7 @@ pub fn printUsage(color: bool) void {
             "  --node-id <id>            Node identifier for lease ownership (default: node-1)\n" ++
             "  --region <name>           Region label for affinity & migration (default: default)\n" ++
             "  --region-peer <r=h:p>     Peer address for region affinity routing (repeatable, max 16)\n" ++
+            "  --allow-peer <h:p>        Allowlist peer forward destinations (repeatable, max 16)\n" ++
             "  --alarm-scan-ms <ms>      S3 remote alarm scan interval (default: 5000, 0 = off)\n" ++
             "  --advertise-addr <h:p>    Peer-reachable host:port for cross-node forwarding\n" ++
             "  --s3-endpoint <url>       S3/R2 endpoint URL (http:// or https://)\n" ++

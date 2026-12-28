@@ -17,6 +17,43 @@ pub const Lease = struct {
     owner_pid: i32,
 };
 
+pub fn checkStorageQuota(
+    io: std.Io,
+    data_dir: []const u8,
+    app_name: []const u8,
+    egg_id: []const u8,
+    max_stored_eggs: u32,
+) !void {
+    if (max_stored_eggs == 0) return;
+    assert(data_dir.len > 0);
+    assert(http.isValidAppName(app_name));
+    assert(http.isValidEggId(egg_id));
+
+    var app_dir_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+    const app_dir = if (std.mem.eql(u8, app_name, "default"))
+        try std.fmt.bufPrint(&app_dir_buf, "{s}/eggs", .{data_dir})
+    else
+        try std.fmt.bufPrint(&app_dir_buf, "{s}/apps/{s}/eggs", .{ data_dir, app_name });
+
+    var existing_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+    const existing_path = try std.fmt.bufPrint(&existing_buf, "{s}/{s}", .{ app_dir, egg_id });
+    if (std.Io.Dir.cwd().statFile(io, existing_path, .{})) |_| {
+        return;
+    } else |_| {}
+
+    var dir = std.Io.Dir.cwd().openDir(io, app_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    var count: u32 = 0;
+    while (count < max_stored_eggs) {
+        const entry = (it.next(io) catch break) orelse break;
+        if (entry.kind == .directory) {
+            count += 1;
+        }
+    }
+    if (count >= max_stored_eggs) return error.StorageQuotaExceeded;
+}
+
 pub fn prepareEggDir(
     io: std.Io,
     data_dir: []const u8,
@@ -148,4 +185,8 @@ test "lease monotonic epoch acquire and release" {
 
     const l2 = try acquireLease(io, paths.egg_dir, 5678, 300);
     try std.testing.expectEqual(@as(u64, 2), l2.epoch);
+
+    try checkStorageQuota(io, tmp_root, "default", "alpha", 1);
+    try std.testing.expectError(error.StorageQuotaExceeded, checkStorageQuota(io, tmp_root, "default", "beta", 1));
+    try checkStorageQuota(io, tmp_root, "default", "beta", 2);
 }

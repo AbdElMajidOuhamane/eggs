@@ -39,6 +39,7 @@ pub const ConnState = enum(u8) {
     waking_ws_sse = 12,
     reconnecting_ws_sse = 13,
     draining_ws_sse_wake = 14,
+    parking_ws_sse = 15,
 };
 
 comptime {
@@ -56,7 +57,11 @@ pub const Conn = struct {
     upstream_open: bool = false,
     upstream_reused: bool = false,
     egg_idx: u16 = NO_EGG,
+    egg_gen: u64 = 0,
     egg_counted: bool = false,
+    has_parsed: bool = false,
+    direct_keep_alive: bool = false,
+    header_start_ms: i64 = 0,
     parsed: http.ParsedRequest = undefined,
     read_len: usize = 0,
     req_body_remaining: usize = 0,
@@ -75,6 +80,9 @@ pub const Conn = struct {
     keep_alive_count: u16 = 0,
     is_sse: bool = false,
     ws_hibernated: bool = false,
+    park_closing_upstream: bool = false,
+    park_wake_pending: bool = false,
+    pong_in_flight: bool = false,
     parked_app_idx: u8 = 0,
     parked_egg_id: [config.MAX_EGG_ID_LEN]u8 = undefined,
     parked_egg_id_len: u8 = 0,
@@ -86,6 +94,8 @@ pub const Conn = struct {
     up_comp: xev.Completion = .{},
     close_client_comp: xev.Completion = .{},
     close_upstream_comp: xev.Completion = .{},
+    pong_comp: xev.Completion = .{},
+    pong_buf: [132]u8 = undefined,
     read_buf: [config.READ_BUF_SIZE]u8 = undefined,
     write_buf: [config.WRITE_BUF_SIZE]u8 = undefined,
 };
@@ -259,7 +269,11 @@ pub const Server = struct {
         conn.upstream_open = false;
         conn.upstream_reused = false;
         conn.egg_idx = NO_EGG;
+        conn.egg_gen = 0;
         conn.egg_counted = false;
+        conn.has_parsed = false;
+        conn.direct_keep_alive = false;
+        conn.header_start_ms = egg_table.nowMs();
         conn.read_len = 0;
         conn.req_body_remaining = 0;
         conn.write_len = 0;
@@ -277,6 +291,9 @@ pub const Server = struct {
         conn.keep_alive_count = 0;
         conn.is_sse = false;
         conn.ws_hibernated = false;
+        conn.park_closing_upstream = false;
+        conn.park_wake_pending = false;
+        conn.pong_in_flight = false;
         conn.parked_egg_id_len = 0;
         conn.parked_path_len = 0;
         conn.wake_queue.reset();
@@ -324,8 +341,12 @@ pub const Server = struct {
             return .disarm;
         }
 
+        const now_ms = egg_table.nowMs();
+        if (conn.read_len == 0) {
+            conn.header_start_ms = now_ms;
+        }
         conn.read_len += n;
-        self.conn_last_io_ms[conn.idx] = egg_table.nowMs();
+        self.conn_last_io_ms[conn.idx] = now_ms;
         switch (http.parseRequest(conn.read_buf[0..conn.read_len])) {
             .incomplete => {
                 if (conn.read_len >= conn.read_buf.len) {
@@ -352,6 +373,7 @@ pub const Server = struct {
             },
             .ok => |parsed| {
                 conn.parsed = parsed;
+                conn.has_parsed = true;
                 conn.req_body_remaining = parsed.content_length - parsed.body_in_head;
                 self.requests_total += 1;
                 self.dispatchRequest(conn);
@@ -377,20 +399,13 @@ pub const Server = struct {
         return diff == 0;
     }
 
-    fn isMutatingControlRoute(route: http.Route) bool {
-        return switch (route) {
-            .deploy, .hibernate, .alarm_set, .alarm_cancel, .migrate => true,
-            else => false,
-        };
-    }
-
     fn dispatchRequest(self: *Server, conn: *Conn) void {
         if (routeRequiresAuth(conn.parsed.route)) {
             if (!self.isAuthorized(conn.parsed)) {
                 self.sendErrorResponse(conn, 401, "Unauthorized", "unauthorized");
                 return;
             }
-            if (self.cfg.admin_token == null and isMutatingControlRoute(conn.parsed.route)) {
+            if (self.cfg.admin_token == null) {
                 if (!config.isLoopbackHost(self.cfg.host)) {
                     self.sendErrorResponse(conn, 403, "Forbidden", "admin token required on non-loopback host");
                     return;
@@ -805,10 +820,12 @@ pub const Server = struct {
                 },
                 .hatching => {
                     conn.egg_idx = idx;
+                    conn.egg_gen = self.eggs.slot_gen[idx];
                     self.conn_states[conn.idx] = .waiting_hatch;
                 },
                 .warm => {
                     conn.egg_idx = idx;
+                    conn.egg_gen = self.eggs.slot_gen[idx];
                     self.startEggForward(conn);
                 },
             }
@@ -819,10 +836,12 @@ pub const Server = struct {
             if (migration.parseRegionHint(conn.parsed.region_hint, conn.parsed.target)) |hint| {
                 if (!std.mem.eql(u8, hint, self.cfg.region)) {
                     if (self.cfg.findRegionPeer(hint)) |rp| {
-                        const target_peer = if (self.cfg.s3Enabled())
-                            storage.lookupPeerOwner(self.io, self.allocator, self.cfg, app_name, id, alarm_mod.nowWallMs()) orelse regionPeerToOwner(rp)
-                        else
-                            regionPeerToOwner(rp);
+                        const target_peer = if (self.cfg.s3Enabled()) blk: {
+                            if (storage.lookupPeerOwner(self.io, self.allocator, self.cfg, app_name, id, alarm_mod.nowWallMs())) |found| {
+                                if (self.cfg.isPeerAllowed(found.hostSlice(), found.port)) break :blk found;
+                            }
+                            break :blk regionPeerToOwner(rp);
+                        } else regionPeerToOwner(rp);
                         self.startPeerForward(conn, app_name, id, target_peer);
                         return;
                     }
@@ -841,6 +860,8 @@ pub const Server = struct {
             self.eggs.clearSlot(idx);
             if (err == storage.StorageError.LeaseConflict) {
                 self.sendErrorResponse(conn, 409, "Conflict", "remote lease conflict");
+            } else if (err == error.StorageQuotaExceeded) {
+                self.sendErrorResponse(conn, 507, "Insufficient Storage", "max stored eggs quota exceeded");
             } else {
                 self.sendErrorResponse(conn, 500, "Internal Server Error", "failed to hatch egg");
             }
@@ -850,6 +871,7 @@ pub const Server = struct {
         switch (outcome) {
             .spawned => {
                 conn.egg_idx = idx;
+                conn.egg_gen = self.eggs.slot_gen[idx];
                 if (self.eggs.states[idx] == .warm) {
                     self.wakeParkedSseForEgg(idx);
                     self.startEggForward(conn);
@@ -885,10 +907,18 @@ pub const Server = struct {
             return;
         };
 
+        if (!self.cfg.isPeerAllowed(peer.hostSlice(), peer.port)) {
+            self.sendErrorResponse(conn, 502, "Bad Gateway", "peer not allowed");
+            return;
+        }
         const addr = std.Io.net.IpAddress.resolve(self.io, peer.hostSlice(), peer.port) catch {
             self.sendErrorResponse(conn, 502, "Bad Gateway", "peer resolve failed");
             return;
         };
+        if (storage.isForbiddenPeerIp(addr)) {
+            self.sendErrorResponse(conn, 502, "Bad Gateway", "peer address forbidden");
+            return;
+        }
         const upstream = xev.TCP.init(addr) catch {
             self.sendErrorResponse(conn, 502, "Bad Gateway", "peer socket init failed");
             return;
@@ -961,6 +991,8 @@ pub const Server = struct {
         const egg_idx = conn.egg_idx;
         assert(egg_idx < config.MAX_EGGS);
         assert(self.eggs.states[egg_idx] == .warm);
+        assert(!conn.upstream_open and !conn.park_closing_upstream);
+        assert(conn.comp.state() != .active);
 
         const want_up_ka = !conn.parsed.is_websocket and !conn.parsed.wants_sse;
         const req_len = self.buildEggForwardReq(conn, egg_idx, want_up_ka) catch {
@@ -1291,6 +1323,10 @@ pub const Server = struct {
             self.tryFinishClosing(conn);
             return .disarm;
         }
+        if (self.conn_states[conn.idx] == .parking_ws_sse) {
+            self.tryFinishParking(conn);
+            return .disarm;
+        }
         if (self.conn_states[conn.idx] != .reading_upstream) return .disarm;
 
         const n = r catch |err| switch (err) {
@@ -1364,7 +1400,10 @@ pub const Server = struct {
     fn completeFramedProxiedResponse(self: *Server, conn: *Conn) void {
         assert(conn.resp_framed and conn.resp_body_remaining == 0);
         if (conn.upstream_open) {
-            if (conn.upstream_keep_alive and conn.egg_idx < config.MAX_EGGS and self.eggs.states[conn.egg_idx] == .warm) {
+            const gen_ok = conn.egg_idx < config.MAX_EGGS and
+                conn.egg_gen == self.eggs.slot_gen[conn.egg_idx] and
+                self.eggs.states[conn.egg_idx] == .warm;
+            if (conn.upstream_keep_alive and gen_ok) {
                 self.upstream_pool.release(self.eggs.ports[conn.egg_idx], self.eggs.epochs[conn.egg_idx], conn.upstream_tcp, egg_table.nowMs());
             } else {
                 _ = std.c.close(conn.upstream_tcp.fd);
@@ -1372,8 +1411,13 @@ pub const Server = struct {
             conn.upstream_open = false;
             conn.upstream_reused = false;
         }
+        const can_ka = conn.client_keep_alive and
+            conn.client_open and
+            conn.req_body_remaining == 0 and
+            conn.has_parsed and
+            conn.read_len == conn.parsed.header_end + conn.parsed.body_in_head;
         self.releaseEggRef(conn);
-        if (conn.client_keep_alive and conn.client_open) {
+        if (can_ka) {
             self.reuseKeepAliveConn(conn);
         } else {
             self.closeConn(conn);
@@ -1419,11 +1463,7 @@ pub const Server = struct {
 
         conn.sent_any_resp = true;
         if (conn.is_direct_response) {
-            if (!conn.upstream_open and
-                conn.parsed.keep_alive and
-                conn.client_open and
-                conn.keep_alive_count < config.MAX_KEEP_ALIVE_REQS)
-            {
+            if (conn.direct_keep_alive and conn.client_open) {
                 self.reuseKeepAliveConn(conn);
             } else {
                 self.closeConn(conn);
@@ -1481,7 +1521,7 @@ pub const Server = struct {
         _ = buf;
         const conn = ud.?;
         const self = conn.server;
-        if (self.conn_states[conn.idx] == .parked_ws_sse) {
+        if (self.conn_states[conn.idx] == .parked_ws_sse or self.conn_states[conn.idx] == .parking_ws_sse) {
             return self.handleParkedWsRead(conn, r);
         }
         if (self.conn_states[conn.idx] != .tunneling) return .disarm;
@@ -1574,6 +1614,14 @@ pub const Server = struct {
         _ = buf;
         const conn = ud.?;
         const self = conn.server;
+        if (self.conn_states[conn.idx] == .closing) {
+            self.tryFinishClosing(conn);
+            return .disarm;
+        }
+        if (self.conn_states[conn.idx] == .parking_ws_sse) {
+            self.tryFinishParking(conn);
+            return .disarm;
+        }
         if (self.conn_states[conn.idx] != .tunneling) return .disarm;
 
         const n = r catch {
@@ -1658,11 +1706,14 @@ pub const Server = struct {
                     self.parkWsSseConn(conn, now_ms);
                 }
             } else if (st == .parked_ws_sse and conn.is_sse and !conn.parsed.is_websocket) {
-                if (now_ms - conn.last_keepalive_ms >= config.WS_HIBERNATE_KEEPALIVE_MS) {
+                if (!conn.pong_in_flight and conn.pong_comp.state() != .active and
+                    now_ms - conn.last_keepalive_ms >= config.WS_HIBERNATE_KEEPALIVE_MS)
+                {
                     conn.last_keepalive_ms = now_ms;
+                    conn.pong_in_flight = true;
                     conn.client_tcp.write(
                         &self.loop,
-                        &conn.up_comp,
+                        &conn.pong_comp,
                         .{ .slice = ws_sse.SSE_KEEPALIVE_COMMENT },
                         Conn,
                         conn,
@@ -1678,9 +1729,10 @@ pub const Server = struct {
     fn parkWsSseConn(self: *Server, conn: *Conn, now_ms: i64) void {
         assert(conn.client_open and conn.upstream_open);
         assert(conn.parked_egg_id_len > 0);
-        const was_sse_reading = (self.conn_states[conn.idx] == .reading_upstream);
-        self.conn_states[conn.idx] = .parked_ws_sse;
+        self.conn_states[conn.idx] = .parking_ws_sse;
         conn.ws_hibernated = true;
+        conn.park_closing_upstream = true;
+        conn.park_wake_pending = false;
         conn.read_len = 0;
         conn.wake_queue.reset();
         conn.last_keepalive_ms = now_ms;
@@ -1688,16 +1740,20 @@ pub const Server = struct {
         _ = std.c.shutdown(conn.upstream_tcp.fd, std.c.SHUT.RDWR);
         conn.upstream_tcp.close(&self.loop, &conn.close_upstream_comp, Conn, conn, onParkCloseUpstream);
         self.releaseEggRef(conn);
+        self.tryFinishParking(conn);
+    }
 
-        if (was_sse_reading) {
-            conn.client_tcp.read(
-                &self.loop,
-                &conn.comp,
-                .{ .slice = &conn.read_buf },
-                Conn,
-                conn,
-                onTunnelClientRead,
-            );
+    fn tryFinishParking(self: *Server, conn: *Conn) void {
+        if (self.conn_states[conn.idx] != .parking_ws_sse) return;
+        if (conn.park_closing_upstream or conn.upstream_open) return;
+        if (conn.up_comp.state() == .active) return;
+        if (conn.close_upstream_comp.state() == .active) return;
+        if (!conn.parsed.is_websocket and conn.comp.state() == .active) return;
+
+        self.conn_states[conn.idx] = .parked_ws_sse;
+        if (conn.park_wake_pending) {
+            conn.park_wake_pending = false;
+            self.wakeParkedWsSse(conn);
         }
     }
 
@@ -1714,6 +1770,12 @@ pub const Server = struct {
         r catch {};
         const conn = ud.?;
         conn.upstream_open = false;
+        conn.park_closing_upstream = false;
+        if (conn.server.conn_states[conn.idx] == .closing) {
+            conn.server.tryFinishClosing(conn);
+        } else if (conn.server.conn_states[conn.idx] == .parking_ws_sse) {
+            conn.server.tryFinishParking(conn);
+        }
         return .disarm;
     }
 
@@ -1730,6 +1792,11 @@ pub const Server = struct {
         _ = s;
         _ = buf;
         const conn = ud.?;
+        conn.pong_in_flight = false;
+        if (conn.server.conn_states[conn.idx] == .closing) {
+            conn.server.tryFinishClosing(conn);
+            return .disarm;
+        }
         _ = r catch {
             conn.server.closeConn(conn);
             return .disarm;
@@ -1746,17 +1813,19 @@ pub const Server = struct {
     }
 
     fn sendParkedPong(self: *Server, conn: *Conn, hdr: ws_sse.FrameHeader, flen: usize) void {
+        if (conn.pong_in_flight or conn.pong_comp.state() == .active) return;
         var tmp: [125]u8 = undefined;
         const plen: usize = @intCast(hdr.payload_len);
         if (plen > 0) {
             @memcpy(tmp[0..plen], conn.read_buf[hdr.header_len..flen]);
             if (hdr.masked) ws_sse.unmaskPayload(tmp[0..plen], hdr.mask_key);
         }
-        const pong_len = ws_sse.buildPongFrame(&conn.write_buf, tmp[0..plen]) catch return;
+        const pong_len = ws_sse.buildPongFrame(&conn.pong_buf, tmp[0..plen]) catch return;
+        conn.pong_in_flight = true;
         conn.client_tcp.write(
             &self.loop,
-            &conn.up_comp,
-            .{ .slice = conn.write_buf[0..pong_len] },
+            &conn.pong_comp,
+            .{ .slice = conn.pong_buf[0..pong_len] },
             Conn,
             conn,
             onParkedPongWrite,
@@ -1805,8 +1874,13 @@ pub const Server = struct {
                 .pong => {},
                 else => {
                     conn.wake_queue.enqueue(conn.read_buf[0..flen]) catch {
-                        const cl = ws_sse.buildCloseFrame(&conn.write_buf, 1013) catch 0;
-                        if (cl > 0) conn.client_tcp.write(&self.loop, &conn.up_comp, .{ .slice = conn.write_buf[0..cl] }, Conn, conn, onParkedPongWrite);
+                        if (!conn.pong_in_flight and conn.pong_comp.state() != .active) {
+                            const cl = ws_sse.buildCloseFrame(&conn.pong_buf, 1013) catch 0;
+                            if (cl > 0) {
+                                conn.pong_in_flight = true;
+                                conn.client_tcp.write(&self.loop, &conn.pong_comp, .{ .slice = conn.pong_buf[0..cl] }, Conn, conn, onParkedPongWrite);
+                            }
+                        }
                         self.closeConn(conn);
                         return .disarm;
                     };
@@ -1817,6 +1891,10 @@ pub const Server = struct {
         }
 
         if (woke) {
+            if (self.conn_states[conn.idx] == .parking_ws_sse) {
+                conn.park_wake_pending = true;
+                return .disarm;
+            }
             self.wakeParkedWsSse(conn);
             return .disarm;
         }
@@ -1839,9 +1917,13 @@ pub const Server = struct {
             switch (self.eggs.states[idx]) {
                 .free => unreachable,
                 .hibernating => conn.egg_idx = NO_EGG,
-                .hatching => conn.egg_idx = idx,
+                .hatching => {
+                    conn.egg_idx = idx;
+                    conn.egg_gen = self.eggs.slot_gen[idx];
+                },
                 .warm => {
                     conn.egg_idx = idx;
+                    conn.egg_gen = self.eggs.slot_gen[idx];
                     self.reconnectParkedUpstream(conn);
                 },
             }
@@ -1881,13 +1963,23 @@ pub const Server = struct {
         const app_i = self.eggs.app_idx[egg_idx];
         const egg_id = self.eggs.getId(egg_idx);
         for (0..config.MAX_CONNS) |i| {
-            if (self.conn_states[i] != .parked_ws_sse) continue;
+            const st = self.conn_states[i];
+            if (st != .parked_ws_sse and st != .parking_ws_sse) continue;
             const conn = &self.conns[i];
             if (!conn.is_sse or conn.parsed.is_websocket) continue;
             if (conn.parked_app_idx != app_i) continue;
             const cid = conn.parked_egg_id[0..conn.parked_egg_id_len];
             if (!std.mem.eql(u8, cid, egg_id)) continue;
+            if (st == .parking_ws_sse) {
+                conn.park_wake_pending = true;
+                continue;
+            }
+            if (conn.comp.state() == .active or conn.upstream_open) {
+                conn.park_wake_pending = true;
+                continue;
+            }
             conn.egg_idx = egg_idx;
+            conn.egg_gen = self.eggs.slot_gen[egg_idx];
             self.reconnectParkedUpstream(conn);
         }
     }
@@ -1896,6 +1988,8 @@ pub const Server = struct {
         const egg_idx = conn.egg_idx;
         assert(egg_idx < config.MAX_EGGS);
         assert(self.eggs.states[egg_idx] == .warm);
+        assert(!conn.upstream_open and !conn.park_closing_upstream);
+        assert(conn.comp.state() != .active);
 
         const id = self.eggs.getId(egg_idx);
         const fpath = conn.parked_path[0..conn.parked_path_len];
@@ -2133,6 +2227,15 @@ pub const Server = struct {
         self.sendText(conn, status, reason, "application/json", body);
     }
 
+    fn canReuseAfterDirectResponse(conn: *const Conn) bool {
+        if (!conn.has_parsed) return false;
+        if (conn.upstream_open) return false;
+        if (!conn.parsed.keep_alive) return false;
+        if (conn.keep_alive_count >= config.MAX_KEEP_ALIVE_REQS) return false;
+        if (conn.req_body_remaining != 0) return false;
+        return conn.read_len == conn.parsed.header_end + conn.parsed.content_length;
+    }
+
     fn sendText(
         self: *Server,
         conn: *Conn,
@@ -2141,7 +2244,8 @@ pub const Server = struct {
         content_type: []const u8,
         body: []const u8,
     ) void {
-        const allow_ka = !conn.upstream_open and conn.parsed.keep_alive and conn.keep_alive_count < config.MAX_KEEP_ALIVE_REQS;
+        const allow_ka = canReuseAfterDirectResponse(conn);
+        conn.direct_keep_alive = allow_ka;
         const len = http.writeTextResponseConn(&conn.write_buf, status, reason, content_type, body, allow_ka) catch {
             self.closeConn(conn);
             return;
@@ -2169,19 +2273,22 @@ pub const Server = struct {
     fn releaseEggRef(self: *Server, conn: *Conn) void {
         if (conn.egg_counted and conn.egg_idx < config.MAX_EGGS) {
             const egg_idx = conn.egg_idx;
-            if (self.eggs.in_flight[egg_idx] > 0) {
-                self.eggs.in_flight[egg_idx] -= 1;
-            }
-            const now_ms = egg_table.nowMs();
-            if (self.eggs.states[egg_idx] == .warm) {
-                self.eggs.last_active_ms[egg_idx] = now_ms;
-                if (self.eggs.reload_pending[egg_idx] and self.eggs.in_flight[egg_idx] == 0) {
-                    self.hibernateEggSlot(egg_idx, now_ms);
+            if (conn.egg_gen == self.eggs.slot_gen[egg_idx]) {
+                if (self.eggs.in_flight[egg_idx] > 0) {
+                    self.eggs.in_flight[egg_idx] -= 1;
+                }
+                const now_ms = egg_table.nowMs();
+                if (self.eggs.states[egg_idx] == .warm) {
+                    self.eggs.last_active_ms[egg_idx] = now_ms;
+                    if (self.eggs.reload_pending[egg_idx] and self.eggs.in_flight[egg_idx] == 0) {
+                        self.hibernateEggSlot(egg_idx, now_ms);
+                    }
                 }
             }
             conn.egg_counted = false;
         }
         conn.egg_idx = NO_EGG;
+        conn.egg_gen = 0;
     }
 
     fn reuseKeepAliveConn(self: *Server, conn: *Conn) void {
@@ -2192,6 +2299,10 @@ pub const Server = struct {
 
         conn.keep_alive_count += 1;
         conn.egg_idx = NO_EGG;
+        conn.egg_gen = 0;
+        conn.has_parsed = false;
+        conn.direct_keep_alive = false;
+        conn.header_start_ms = 0;
         conn.read_len = 0;
         conn.req_body_remaining = 0;
         conn.write_len = 0;
@@ -2209,6 +2320,8 @@ pub const Server = struct {
         conn.client_keep_alive = false;
         conn.is_sse = false;
         conn.ws_hibernated = false;
+        conn.park_closing_upstream = false;
+        conn.park_wake_pending = false;
         conn.parked_egg_id_len = 0;
         conn.parked_path_len = 0;
         conn.wake_queue.reset();
@@ -2230,11 +2343,11 @@ pub const Server = struct {
 
         self.releaseEggRef(conn);
 
-        if (conn.upstream_open) {
+        if (conn.upstream_open and conn.close_upstream_comp.state() != .active) {
             _ = std.c.shutdown(conn.upstream_tcp.fd, std.c.SHUT.RDWR);
             conn.upstream_tcp.close(&self.loop, &conn.close_upstream_comp, Conn, conn, onCloseUpstream);
         }
-        if (conn.client_open) {
+        if (conn.client_open and conn.close_client_comp.state() != .active) {
             _ = std.c.shutdown(conn.client_tcp.fd, std.c.SHUT.RDWR);
             conn.client_tcp.close(&self.loop, &conn.close_client_comp, Conn, conn, onCloseClient);
         }
@@ -2247,6 +2360,7 @@ pub const Server = struct {
         if (self.conn_states[conn.idx] != .closing) return;
         if (conn.client_open or conn.upstream_open) return;
         if (conn.comp.state() == .active or conn.up_comp.state() == .active) return;
+        if (conn.pong_comp.state() == .active) return;
         if (conn.close_client_comp.state() == .active or conn.close_upstream_comp.state() == .active) return;
         self.finishCloseConn(conn);
     }
@@ -2290,6 +2404,7 @@ pub const Server = struct {
         assert(self.conn_states[conn.idx] == .closing);
         assert(!conn.client_open and !conn.upstream_open);
         assert(conn.comp.state() != .active and conn.up_comp.state() != .active);
+        assert(conn.pong_comp.state() != .active);
         self.conn_states[conn.idx] = .free;
         self.conn_pool.release(conn.idx);
     }
@@ -2323,7 +2438,15 @@ pub const Server = struct {
             }
             return;
         }
-        self.eggs.reapExited(self.io, self.cfg, self.allocator, now_ms, &self.alarms);
+        var iter: usize = 0;
+        while (iter < config.MAX_EGGS) : (iter += 1) {
+            const reaped = self.eggs.reapNextExited() orelse break;
+            self.upstream_pool.closeForPort(reaped.port);
+            if (!reaped.clean_hibernate or self.eggs.in_flight[reaped.slot_idx] > 0) {
+                self.failConnsForEgg(reaped.slot_idx, 502, "Bad Gateway", "egg process exited");
+            }
+            self.eggs.finishReapedSlot(reaped, self.io, self.cfg, self.allocator, now_ms, &self.alarms);
+        }
     }
 
     fn isEggSlotReady(self: *Server, egg_idx: u16) bool {
@@ -2529,6 +2652,7 @@ pub const Server = struct {
         const app_i = self.eggs.app_idx[idx];
         const app_name = self.cfg.apps[app_i].name;
         const egg_id = self.eggs.getId(idx);
+        try lease.checkStorageQuota(self.io, self.cfg.data_dir, app_name, egg_id, self.cfg.max_stored_eggs);
         var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
         const paths = try lease.prepareEggDir(self.io, self.cfg.data_dir, app_name, egg_id, &self.eggs.egg_dirs[idx], &db_buf);
         var abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
@@ -2601,15 +2725,31 @@ pub const Server = struct {
     fn sweepStalledConns(self: *Server, now_ms: i64) void {
         for (0..config.MAX_CONNS) |i| {
             const st = self.conn_states[i];
-            const limit_ms: i64 = switch (st) {
-                .reading_client => if (self.conns[i].keep_alive_count > 0 and self.conns[i].read_len == 0)
-                    config.KEEP_ALIVE_IDLE_TIMEOUT_MS
-                else
-                    config.HEADER_READ_TIMEOUT_MS,
-                .waiting_hatch, .connecting_upstream, .writing_upstream, .streaming_req_body, .writing_req_body, .reading_upstream, .writing_client => config.BODY_IO_TIMEOUT_MS,
-                .free, .tunneling, .closing, .parked_ws_sse, .waking_ws_sse, .reconnecting_ws_sse, .draining_ws_sse_wake => continue,
+            const timed_out = switch (st) {
+                .reading_client => blk: {
+                    const conn = &self.conns[i];
+                    if (conn.keep_alive_count > 0 and conn.read_len == 0) {
+                        break :blk now_ms - self.conn_last_io_ms[i] >= config.KEEP_ALIVE_IDLE_TIMEOUT_MS;
+                    }
+                    const idle_hit = now_ms - self.conn_last_io_ms[i] >= config.HEADER_READ_TIMEOUT_MS;
+                    const total_hit = conn.header_start_ms > 0 and now_ms - conn.header_start_ms >= config.HEADER_READ_TIMEOUT_MS;
+                    break :blk idle_hit or total_hit;
+                },
+                .waiting_hatch,
+                .connecting_upstream,
+                .writing_upstream,
+                .streaming_req_body,
+                .writing_req_body,
+                .reading_upstream,
+                .writing_client,
+                .parking_ws_sse,
+                .waking_ws_sse,
+                .reconnecting_ws_sse,
+                .draining_ws_sse_wake,
+                => now_ms - self.conn_last_io_ms[i] >= config.BODY_IO_TIMEOUT_MS,
+                .free, .tunneling, .closing, .parked_ws_sse => continue,
             };
-            if (now_ms - self.conn_last_io_ms[i] < limit_ms) continue;
+            if (!timed_out) continue;
             if (self.conns[i].client_open) {
                 _ = std.c.shutdown(self.conns[i].client_tcp.fd, std.c.SHUT.RDWR);
             }
@@ -2942,7 +3082,7 @@ fn sendInternalPost(io: std.Io, port: u16, path: []const u8, token: []const u8) 
     var w = stream.writer(io, &wbuf);
     w.interface.writeAll(req) catch return false;
     w.interface.flush() catch return false;
-    return true;
+    return readInternalOkResponse(io, stream);
 }
 
 fn sendInternalPostWithDir(io: std.Io, port: u16, path: []const u8, token: []const u8, egg_dir: []const u8) bool {
@@ -2962,5 +3102,19 @@ fn sendInternalPostWithDir(io: std.Io, port: u16, path: []const u8, token: []con
     var w = stream.writer(io, &wbuf);
     w.interface.writeAll(req) catch return false;
     w.interface.flush() catch return false;
-    return true;
+    return readInternalOkResponse(io, stream);
+}
+
+fn readInternalOkResponse(io: std.Io, stream: std.Io.net.Stream) bool {
+    var rbuf: [256]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    var resp: [256]u8 = undefined;
+    var total: usize = 0;
+    while (total < resp.len) {
+        const n = r.interface.readSliceShort(resp[total..]) catch break;
+        if (n == 0) break;
+        total += n;
+        if (std.mem.indexOf(u8, resp[0..total], "\r\n") != null) break;
+    }
+    return std.mem.startsWith(u8, resp[0..total], "HTTP/1.1 200");
 }

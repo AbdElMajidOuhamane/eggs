@@ -8,6 +8,8 @@ pub const MAX_EGGS: u16 = 128;
 pub const MAX_CONNS: u16 = 128;
 pub const MAX_APPS: u8 = 16;
 pub const MAX_REGION_PEERS: usize = 16;
+pub const MAX_ALLOWED_PEERS: usize = 16;
+pub const MAX_WAL_SEGMENTS: u32 = 128;
 pub const MAX_ALARMS: u16 = 256;
 pub const MAX_EGG_ID_LEN: usize = 64;
 pub const MAX_APP_NAME_LEN: usize = 32;
@@ -129,6 +131,9 @@ pub const Config = struct {
     region: []const u8 = "default",
     region_peers: [MAX_REGION_PEERS]RegionPeer = @splat(.{}),
     region_peer_count: u8 = 0,
+    allow_peers: [MAX_ALLOWED_PEERS]RegionPeer = @splat(.{}),
+    allow_peer_count: u8 = 0,
+    max_stored_eggs: u32 = 0,
     alarm_scan_interval_ms: i64 = 5_000,
     advertise_addr: ?[]const u8 = null,
     admin_token: ?[]const u8 = null,
@@ -167,6 +172,23 @@ pub const Config = struct {
             }
         }
         return null;
+    }
+
+    pub fn isPeerAllowed(self: *const Config, host: []const u8, port: u16) bool {
+        if (self.allow_peer_count == 0) return true;
+        var i: u8 = 0;
+        while (i < self.allow_peer_count) : (i += 1) {
+            if (self.allow_peers[i].port == port and std.mem.eql(u8, self.allow_peers[i].hostSlice(), host)) {
+                return true;
+            }
+        }
+        i = 0;
+        while (i < self.region_peer_count) : (i += 1) {
+            if (self.region_peers[i].port == port and std.mem.eql(u8, self.region_peers[i].hostSlice(), host)) {
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -240,6 +262,10 @@ fn parseStorageOrClusterFlag(
         cfg.region = val;
     } else if (matchValueFlag(arg, args, i, "--region-peer")) |val| {
         try parseRegionPeerFlag(cfg, val);
+    } else if (matchValueFlag(arg, args, i, "--allow-peer")) |val| {
+        try parseAllowPeerFlag(cfg, val);
+    } else if (matchValueFlag(arg, args, i, "--max-stored-eggs")) |val| {
+        cfg.max_stored_eggs = std.fmt.parseInt(u32, val, 10) catch return ParseError.InvalidValue;
     } else if (matchValueFlag(arg, args, i, "--alarm-scan-ms")) |val| {
         cfg.alarm_scan_interval_ms = std.fmt.parseInt(i64, val, 10) catch return ParseError.InvalidValue;
         if (cfg.alarm_scan_interval_ms < 0) return ParseError.InvalidValue;
@@ -270,6 +296,18 @@ fn parseStorageOrClusterFlag(
         return false;
     }
     return true;
+}
+
+fn parseAllowPeerFlag(cfg: *Config, val: []const u8) ParseError!void {
+    if (cfg.allow_peer_count >= MAX_ALLOWED_PEERS) return ParseError.InvalidValue;
+    const colon = std.mem.lastIndexOfScalar(u8, val, ':') orelse return ParseError.InvalidValue;
+    const host = val[0..colon];
+    const port = std.fmt.parseInt(u16, val[colon + 1 ..], 10) catch return ParseError.InvalidValue;
+    if (host.len == 0 or host.len > 128 or port == 0) return ParseError.InvalidValue;
+    var entry: RegionPeer = .{ .port = port, .host_len = @intCast(host.len) };
+    @memcpy(entry.host[0..host.len], host);
+    cfg.allow_peers[cfg.allow_peer_count] = entry;
+    cfg.allow_peer_count += 1;
 }
 
 fn parseRegionPeerFlag(cfg: *Config, val: []const u8) ParseError!void {
@@ -550,4 +588,24 @@ test "parseArgs version flags" {
         const cfg = try parseArgs(&args);
         try std.testing.expect(cfg.show_version);
     }
+}
+
+test "parseArgs allow-peer and max-stored-eggs" {
+    const args = [_][]const u8{
+        "eggs",
+        "--allow-peer",
+        "10.0.0.2:8787",
+        "--region-peer=eu=10.0.0.9:8787",
+        "--max-stored-eggs=64",
+    };
+    const cfg = try parseArgs(&args);
+    try std.testing.expectEqual(@as(u32, 64), cfg.max_stored_eggs);
+    try std.testing.expect(cfg.isPeerAllowed("10.0.0.2", 8787));
+    try std.testing.expect(cfg.isPeerAllowed("10.0.0.9", 8787));
+    try std.testing.expect(!cfg.isPeerAllowed("169.254.169.254", 80));
+
+    const def_args = [_][]const u8{"eggs"};
+    const def_cfg = try parseArgs(&def_args);
+    try std.testing.expectEqual(@as(u32, 0), def_cfg.max_stored_eggs);
+    try std.testing.expect(def_cfg.isPeerAllowed("10.0.0.2", 8787));
 }

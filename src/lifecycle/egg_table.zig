@@ -56,6 +56,7 @@ pub const EggTable = struct {
     wal_offset: [config.MAX_EGGS]usize = @splat(0),
     reload_pending: [config.MAX_EGGS]bool = @splat(false),
     epochs: [config.MAX_EGGS]u64 = @splat(0),
+    slot_gen: [config.MAX_EGGS]u64 = @splat(0),
 
     // Cold columns (touched only on hatch, reap, and /_eggs/list).
     ids: [config.MAX_EGGS][config.MAX_EGG_ID_LEN]u8 = undefined,
@@ -91,6 +92,7 @@ pub const EggTable = struct {
         self.last_backup_ms = @splat(0);
         self.reload_pending = @splat(false);
         self.epochs = @splat(0);
+        self.slot_gen = @splat(0);
         self.id_lens = @splat(0);
         self.egg_dir_lens = @splat(0);
         self.etag_lens = @splat(0);
@@ -220,6 +222,8 @@ pub const EggTable = struct {
         self.wal_offset[idx] = 0;
         self.reload_pending[idx] = false;
         self.epochs[idx] = 0;
+        self.slot_gen[idx] +%= 1;
+        if (self.slot_gen[idx] == 0) self.slot_gen[idx] = 1;
 
         @memcpy(self.ids[idx][0..id.len], id);
         self.id_lens[idx] = @intCast(id.len);
@@ -248,6 +252,8 @@ pub const EggTable = struct {
         const egg_id = self.getId(idx);
         const port = self.ports[idx];
         const now_ms = nowMs();
+
+        try lease.checkStorageQuota(io, cfg.data_dir, app_spec.name, egg_id, cfg.max_stored_eggs);
 
         var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
         const paths = try lease.prepareEggDir(
@@ -311,6 +317,8 @@ pub const EggTable = struct {
         const egg_id = self.getId(idx);
         const now_ms = nowMs();
 
+        try lease.checkStorageQuota(io, cfg.data_dir, app_spec.name, egg_id, cfg.max_stored_eggs);
+
         var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
         const paths = try lease.prepareEggDir(io, cfg.data_dir, app_spec.name, egg_id, &self.egg_dirs[idx], &db_buf);
         self.egg_dir_lens[idx] = @intCast(paths.egg_dir.len);
@@ -361,7 +369,7 @@ pub const EggTable = struct {
                 if (rlease.etag_len > 0) {
                     @memcpy(self.etags[idx][0..rlease.etag_len], rlease.etag[0..rlease.etag_len]);
                 }
-                const pull_res = try storage.pullSnapshot(io, allocator, cfg, app_name, egg_id, db_path);
+                const pull_res = try storage.pullSnapshot(io, allocator, cfg, app_name, egg_id, db_path, rlease.epoch);
                 if (pull_res.pulled) {
                     self.s3_pulls_total += 1;
                     self.snapshot_base_epoch[idx] = pull_res.base_epoch;
@@ -586,6 +594,84 @@ pub const EggTable = struct {
         self.pool.release(idx);
     }
 
+    pub const ReapedExit = struct {
+        slot_idx: u16,
+        port: u16,
+        pid: std.posix.pid_t,
+        clean_hibernate: bool,
+    };
+
+    pub fn reapNextExited(self: *const EggTable) ?ReapedExit {
+        var iter: usize = 0;
+        while (iter < config.MAX_EGGS) : (iter += 1) {
+            var status: c_int = 0;
+            const pid = std.c.waitpid(-1, &status, std.c.W.NOHANG);
+            if (pid <= 0) return null;
+            const slot_idx = self.findByPid(pid) orelse continue;
+            const ustatus: u32 = @bitCast(status);
+            const clean_exit = std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0;
+            return .{
+                .slot_idx = slot_idx,
+                .port = self.ports[slot_idx],
+                .pid = pid,
+                .clean_hibernate = (self.states[slot_idx] == .hibernating and clean_exit),
+            };
+        }
+        return null;
+    }
+
+    pub fn finishReapedSlot(
+        self: *EggTable,
+        reaped: ReapedExit,
+        io: std.Io,
+        cfg: config.Config,
+        allocator: std.mem.Allocator,
+        now_ms: i64,
+        alarms: ?*alarm_mod.AlarmTable,
+    ) void {
+        const slot_idx = reaped.slot_idx;
+        const egg_dir = self.getEggDir(slot_idx);
+        const app_i = self.app_idx[slot_idx];
+        const app_name = cfg.apps[app_i].name;
+        const egg_id = self.getId(slot_idx);
+
+        if (alarms) |al| {
+            if (alarm_mod.readAlarmFile(io, egg_dir)) |fire_at| {
+                al.set(app_i, egg_id, fire_at) catch {};
+            }
+        }
+
+        lease.releaseLease(io, egg_dir, self.epochs[slot_idx], now_ms);
+
+        if (reaped.clean_hibernate) {
+            self.hibernations_total += 1;
+            log.emit(cfg.node_id, "egg_hibernate", app_name, egg_id, "\"epoch\":{d}", .{self.epochs[slot_idx]});
+            if (cfg.s3Enabled()) {
+                var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+                if (std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir})) |db_path| {
+                    storage.pushSnapshot(io, allocator, cfg, app_name, egg_id, db_path, self.epochs[slot_idx]) catch |err| {
+                        log.emit(cfg.node_id, "s3_push_error", app_name, egg_id, "\"err\":\"{s}\"", .{@errorName(err)});
+                    };
+                    self.s3_pushes_total += 1;
+                } else |_| {}
+                storage.releaseRemoteLease(
+                    io,
+                    allocator,
+                    cfg,
+                    app_name,
+                    egg_id,
+                    self.epochs[slot_idx],
+                    self.getEtag(slot_idx),
+                    now_ms,
+                );
+            }
+        } else {
+            self.crashes_total += 1;
+            log.emit(cfg.node_id, "egg_crash", app_name, egg_id, "\"pid\":{d}", .{reaped.pid});
+        }
+        self.clearSlot(slot_idx);
+    }
+
     pub fn reapExited(
         self: *EggTable,
         io: std.Io,
@@ -596,53 +682,8 @@ pub const EggTable = struct {
     ) void {
         var iter: usize = 0;
         while (iter < config.MAX_EGGS) : (iter += 1) {
-            var status: c_int = 0;
-            const pid = std.c.waitpid(-1, &status, std.c.W.NOHANG);
-            if (pid <= 0) break;
-
-            const slot_idx = self.findByPid(pid) orelse continue;
-            const egg_dir = self.getEggDir(slot_idx);
-            const app_i = self.app_idx[slot_idx];
-            const app_name = cfg.apps[app_i].name;
-            const egg_id = self.getId(slot_idx);
-
-            if (alarms) |al| {
-                if (alarm_mod.readAlarmFile(io, egg_dir)) |fire_at| {
-                    al.set(app_i, egg_id, fire_at) catch {};
-                }
-            }
-
-            lease.releaseLease(io, egg_dir, self.epochs[slot_idx], now_ms);
-
-            const ustatus: u32 = @bitCast(status);
-            const clean_exit = std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0;
-            if (self.states[slot_idx] == .hibernating and clean_exit) {
-                self.hibernations_total += 1;
-                log.emit(cfg.node_id, "egg_hibernate", app_name, egg_id, "\"epoch\":{d}", .{self.epochs[slot_idx]});
-                if (cfg.s3Enabled()) {
-                    var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
-                    if (std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir})) |db_path| {
-                        storage.pushSnapshot(io, allocator, cfg, app_name, egg_id, db_path, self.epochs[slot_idx]) catch |err| {
-                            log.emit(cfg.node_id, "s3_push_error", app_name, egg_id, "\"err\":\"{s}\"", .{@errorName(err)});
-                        };
-                        self.s3_pushes_total += 1;
-                    } else |_| {}
-                    storage.releaseRemoteLease(
-                        io,
-                        allocator,
-                        cfg,
-                        app_name,
-                        egg_id,
-                        self.epochs[slot_idx],
-                        self.getEtag(slot_idx),
-                        now_ms,
-                    );
-                }
-            } else {
-                self.crashes_total += 1;
-                log.emit(cfg.node_id, "egg_crash", app_name, egg_id, "\"pid\":{d}", .{pid});
-            }
-            self.clearSlot(slot_idx);
+            const reaped = self.reapNextExited() orelse break;
+            self.finishReapedSlot(reaped, io, cfg, allocator, now_ms, alarms);
         }
     }
 
@@ -757,6 +798,8 @@ test "EggTable multi-app allocate, warm, hibernate, clear" {
     // LRU eviction selection skips busy eggs and picks lowest last_active_ms.
     table.markWarm(idx2, 2000);
     const idx3 = table.allocateSlot(0, "beta", 19000, 1500) orelse unreachable;
+    try std.testing.expectEqual(idx1, idx3);
+    try std.testing.expect(table.slot_gen[idx3] > 1);
     table.markWarm(idx3, 1500);
     try std.testing.expectEqual(@as(?u16, idx3), table.findLruIdleSlot());
     table.in_flight[idx3] = 1;

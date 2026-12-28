@@ -277,6 +277,7 @@ pub fn pullSnapshot(
     app_name: []const u8,
     egg_id: []const u8,
     local_db_path: []const u8,
+    current_lease_epoch: u64,
 ) !PullResult {
     var key_buf: [256]u8 = undefined;
     const obj_path = try std.fmt.bufPrint(
@@ -305,13 +306,47 @@ pub fn pullSnapshot(
         try f.writeStreamingAll(io, res.body);
     }
     try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), local_db_path, io);
-    const tail = pullWalTail(io, allocator, cfg, app_name, egg_id, local_db_path);
+
+    const snap_epoch = pullSnapshotEpoch(io, allocator, cfg, app_name, egg_id);
+    const tail = pullWalTail(io, allocator, cfg, app_name, egg_id, local_db_path, snap_epoch, current_lease_epoch);
     return .{
         .pulled = true,
         .base_epoch = tail.base_epoch,
         .wal_seq = tail.wal_seq,
         .wal_bytes = tail.wal_bytes,
     };
+}
+
+fn pullSnapshotEpoch(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    app_name: []const u8,
+    egg_id: []const u8,
+) u64 {
+    var key_buf: [256]u8 = undefined;
+    const spath = std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/snapshot.json", .{ cfg.s3_bucket.?, app_name, egg_id }) catch return 0;
+    const sres = doS3Request(io, allocator, cfg, "GET", spath, "", null, null) catch return 0;
+    defer allocator.free(sres.body);
+    if (sres.status != 200) return 0;
+    const ep = parseLeaseJsonInt(sres.body, "epoch");
+    return if (ep > 0) @intCast(ep) else 0;
+}
+
+fn pushSnapshotEpoch(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+    app_name: []const u8,
+    egg_id: []const u8,
+    snapshot_epoch: u64,
+) void {
+    var key_buf: [256]u8 = undefined;
+    const spath = std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/snapshot.json", .{ cfg.s3_bucket.?, app_name, egg_id }) catch return;
+    var body_buf: [64]u8 = undefined;
+    const body = std.fmt.bufPrint(&body_buf, "{{\"epoch\":{d}}}", .{snapshot_epoch}) catch return;
+    const sres = doS3Request(io, allocator, cfg, "PUT", spath, body, null, null) catch return;
+    allocator.free(sres.body);
 }
 
 pub fn formatWalSegmentPath(
@@ -377,6 +412,8 @@ fn pullWalTail(
     app_name: []const u8,
     egg_id: []const u8,
     local_db_path: []const u8,
+    snap_epoch: u64,
+    current_lease_epoch: u64,
 ) WalTailResult {
     var key_buf: [256]u8 = undefined;
     const mpath = std.fmt.bufPrint(&key_buf, "/{s}/eggs/{s}/{s}/manifest.json", .{ cfg.s3_bucket.?, app_name, egg_id }) catch return .{};
@@ -385,9 +422,13 @@ fn pullWalTail(
     if (mres.status != 200) return .{};
 
     const m = wal.parseManifest(mres.body) catch return .{};
-    if (m.base_epoch == 0 or m.wal_seq == 0) return .{ .base_epoch = m.base_epoch };
+    if (m.base_epoch == 0) return .{};
+    if (snap_epoch > 0 and m.base_epoch < snap_epoch) return .{ .base_epoch = snap_epoch };
+    if (current_lease_epoch > 0 and m.base_epoch >= current_lease_epoch) return .{ .base_epoch = snap_epoch };
+    if (m.wal_seq == 0) return .{ .base_epoch = m.base_epoch };
 
-    const max_seq = @min(m.wal_seq, 1024);
+    const max_seq = @min(m.wal_seq, config.MAX_WAL_SEGMENTS);
+    var accumulated_bytes: usize = 0;
     var seq: u32 = 1;
     while (seq <= max_seq) : (seq += 1) {
         const wpath = formatWalSegmentPath(&key_buf, cfg.s3_bucket.?, app_name, egg_id, m.base_epoch, seq) catch {
@@ -403,6 +444,11 @@ fn pullWalTail(
             wal.removeLocalWalFiles(io, local_db_path);
             return .{ .base_epoch = m.base_epoch };
         }
+        if (accumulated_bytes > config.MAX_SNAPSHOT_BYTES or wres.body.len > config.MAX_SNAPSHOT_BYTES - accumulated_bytes) {
+            wal.removeLocalWalFiles(io, local_db_path);
+            return .{ .base_epoch = m.base_epoch };
+        }
+        accumulated_bytes += wres.body.len;
         wal.writeWalSegment(io, local_db_path, wres.body, seq == 1) catch {
             wal.removeLocalWalFiles(io, local_db_path);
             return .{ .base_epoch = m.base_epoch };
@@ -457,8 +503,9 @@ pub fn pushSnapshot(
     defer allocator.free(res.body);
     if (res.status < 200 or res.status >= 300) return StorageError.HttpError;
 
-    // Reset manifest so subsequent pulls cannot replay WAL segments from an older epoch.
+    // Reset manifest and record snapshot epoch so subsequent pulls cannot replay older WAL segments.
     if (snapshot_epoch > 0) {
+        pushSnapshotEpoch(io, allocator, cfg, app_name, egg_id, snapshot_epoch);
         pushManifest(io, allocator, cfg, app_name, egg_id, .{
             .base_epoch = snapshot_epoch,
             .wal_seq = 0,
@@ -511,8 +558,14 @@ fn buildS3RequestHead(
         .{ method, path, host_hdr, body.len, &amz_date, &payload_hash_hex },
     );
     pos += l1.len;
-    if (if_match) |em| pos += (try std.fmt.bufPrint(out[pos..], "If-Match: {s}\r\n", .{em})).len;
-    if (if_none_match) |enm| pos += (try std.fmt.bufPrint(out[pos..], "If-None-Match: {s}\r\n", .{enm})).len;
+    if (if_match) |em| {
+        if (!isValidEtag(em)) return StorageError.HttpError;
+        pos += (try std.fmt.bufPrint(out[pos..], "If-Match: {s}\r\n", .{em})).len;
+    }
+    if (if_none_match) |enm| {
+        if (!isValidEtag(enm)) return StorageError.HttpError;
+        pos += (try std.fmt.bufPrint(out[pos..], "If-None-Match: {s}\r\n", .{enm})).len;
+    }
     if (auth_hdr) |ah| pos += (try std.fmt.bufPrint(out[pos..], "Authorization: {s}\r\n", .{ah})).len;
     @memcpy(out[pos .. pos + 2], "\r\n");
     return pos + 2;
@@ -594,9 +647,10 @@ fn parseS3Response(allocator: std.mem.Allocator, raw: []const u8) !S3Response {
         const name = std.mem.trim(u8, line[0..colon], " \t");
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "etag")) {
-            const len = @min(value.len, MAX_ETAG_LEN);
-            @memcpy(out.etag[0..len], value[0..len]);
-            out.etag_len = @intCast(len);
+            if (isValidEtag(value)) {
+                @memcpy(out.etag[0..value.len], value);
+                out.etag_len = @intCast(value.len);
+            }
         } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             expected_cl = std.fmt.parseInt(usize, value, 10) catch return StorageError.HttpError;
         } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
@@ -608,6 +662,125 @@ fn parseS3Response(allocator: std.mem.Allocator, raw: []const u8) !S3Response {
     }
     out.body = try allocator.dupe(u8, raw_body);
     return out;
+}
+
+pub fn isValidEtag(val: []const u8) bool {
+    if (val.len == 0 or val.len > MAX_ETAG_LEN) return false;
+    for (val) |c| {
+        if (c < 0x21 or c > 0x7e) return false;
+    }
+    return true;
+}
+
+pub fn isForbiddenPeerIp(addr: std.Io.net.IpAddress) bool {
+    return switch (addr) {
+        .ip4 => |v4| {
+            const b = v4.bytes;
+            if (b[0] == 0) return true;
+            if (b[0] == 169 and b[1] == 254) return true;
+            if (b[0] >= 224) return true;
+            return false;
+        },
+        .ip6 => |v6| {
+            const b = v6.bytes;
+            const all_zero = std.mem.allEqual(u8, &b, 0);
+            if (all_zero) return true;
+            if (b[0] == 0xfe and (b[1] & 0xc0) == 0x80) return true;
+            if (b[0] == 0xff) return true;
+            const v4_mapped_prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+            if (std.mem.eql(u8, b[0..12], &v4_mapped_prefix)) {
+                return isForbiddenPeerIp(.{ .ip4 = .{ .bytes = b[12..16].*, .port = v6.port } });
+            }
+            return false;
+        },
+    };
+}
+
+fn isValidPeerHost(host: []const u8) bool {
+    if (host.len == 0 or host.len > 128) return false;
+    for (host) |c| {
+        if (c <= 0x20 or c >= 0x7f) return false;
+        switch (c) {
+            '/', '@', '?', '#', '\\' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn setFdNonBlocking(fd: std.posix.socket_t, nonblock: bool) void {
+    const cur = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+    if (cur < 0) return;
+    const o_nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    const next = if (nonblock) (cur | o_nonblock) else (cur & ~o_nonblock);
+    _ = std.c.fcntl(fd, std.c.F.SETFL, next);
+}
+
+fn connectWithTimeout(addr: std.Io.net.IpAddress, timeout_sec: u32) !std.Io.net.Stream {
+    const family: c_uint = switch (addr) {
+        .ip4 => std.posix.AF.INET,
+        .ip6 => std.posix.AF.INET6,
+    };
+    const fd = std.c.socket(family, std.posix.SOCK.STREAM, 0);
+    if (fd < 0) return StorageError.HttpError;
+    errdefer _ = std.c.close(fd);
+
+    setFdNonBlocking(fd, true);
+
+    var sin: std.posix.sockaddr.in = undefined;
+    var sin6: std.posix.sockaddr.in6 = undefined;
+    var sa_ptr: *const std.posix.sockaddr = undefined;
+    var sa_len: std.posix.socklen_t = 0;
+
+    switch (addr) {
+        .ip4 => |v4| {
+            sin = .{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, v4.port),
+                .addr = @bitCast(v4.bytes),
+                .zero = @splat(0),
+            };
+            sa_ptr = @ptrCast(&sin);
+            sa_len = @sizeOf(std.posix.sockaddr.in);
+        },
+        .ip6 => |v6| {
+            sin6 = .{
+                .family = std.posix.AF.INET6,
+                .port = std.mem.nativeToBig(u16, v6.port),
+                .flowinfo = 0,
+                .addr = v6.bytes,
+                .scope_id = 0,
+            };
+            sa_ptr = @ptrCast(&sin6);
+            sa_len = @sizeOf(std.posix.sockaddr.in6);
+        },
+    }
+
+    const rc = std.c.connect(fd, sa_ptr, sa_len);
+    if (rc != 0) {
+        const err = std.posix.errno(rc);
+        if (err != .INPROGRESS) return StorageError.HttpError;
+
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = fd,
+            .events = std.posix.POLL.OUT,
+            .revents = 0,
+        }};
+        const timeout_ms: i32 = @intCast(@min(@as(u64, timeout_sec) * 1000, 60_000));
+        const prc = std.posix.poll(&pfd, timeout_ms) catch return StorageError.HttpError;
+        if (prc <= 0) return StorageError.HttpError;
+
+        var so_err: c_int = 0;
+        var so_len: std.posix.socklen_t = @sizeOf(c_int);
+        if (std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, @ptrCast(&so_err), &so_len) != 0) {
+            return StorageError.HttpError;
+        }
+        if (so_err != 0) return StorageError.HttpError;
+    }
+
+    setFdNonBlocking(fd, false);
+    setSocketTimeouts(fd, timeout_sec);
+    return .{ .socket = .{ .handle = fd, .address = addr } };
 }
 
 pub fn setSocketTimeouts(fd: std.posix.socket_t, sec: u32) void {
@@ -628,9 +801,8 @@ fn doS3Request(
 ) !S3Response {
     const ep = try parseEndpoint(cfg.s3_endpoint.?);
     const addr = try std.Io.net.IpAddress.resolve(io, ep.host, ep.port);
-    const stream = try addr.connect(io, .{ .mode = .stream });
+    const stream = try connectWithTimeout(addr, config.S3_IO_TIMEOUT_SEC);
     defer stream.close(io);
-    setSocketTimeouts(stream.socket.handle, config.S3_IO_TIMEOUT_SEC);
 
     var req_head_buf: [2048]u8 = undefined;
     const head_len = try buildS3RequestHead(&req_head_buf, cfg, ep, method, path, body, if_match, if_none_match);
@@ -809,7 +981,7 @@ pub fn parseHostPort(addr: []const u8) ?PeerOwner {
     const colon = std.mem.lastIndexOfScalar(u8, addr, ':') orelse return null;
     const host = addr[0..colon];
     const port = std.fmt.parseInt(u16, addr[colon + 1 ..], 10) catch return null;
-    if (host.len == 0 or host.len > 128 or port == 0) return null;
+    if (!isValidPeerHost(host) or port == 0) return null;
     var out: PeerOwner = .{
         .host = undefined,
         .host_len = @intCast(host.len),
@@ -985,4 +1157,30 @@ test "wal epoch key formatting, list alarm xml parser, and sigv4 query signing" 
     const s1 = try signSigV4(&sig_a, "GET", "/bucket?list-type=2&prefix=eggs%2F", "127.0.0.1:9000", "20261227T000000Z", hash, "us-east-1", "ak", "sk");
     const s2 = try signSigV4(&sig_b, "GET", "/bucket", "127.0.0.1:9000", "20261227T000000Z", hash, "us-east-1", "ak", "sk");
     try std.testing.expect(!std.mem.eql(u8, s1, s2));
+}
+
+test "s3 SSRF ip filter, host validation, and etag sanitization" {
+    try std.testing.expect(isForbiddenPeerIp(.{ .ip4 = .{ .bytes = .{ 169, 254, 169, 254 }, .port = 80 } }));
+    try std.testing.expect(isForbiddenPeerIp(.{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 80 } }));
+    try std.testing.expect(isForbiddenPeerIp(.{ .ip4 = .{ .bytes = .{ 224, 0, 0, 1 }, .port = 80 } }));
+    try std.testing.expect(!isForbiddenPeerIp(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 8787 } }));
+    try std.testing.expect(!isForbiddenPeerIp(.{ .ip4 = .{ .bytes = .{ 10, 0, 0, 2 }, .port = 8787 } }));
+    try std.testing.expect(isForbiddenPeerIp(.{ .ip6 = .{ .bytes = .{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = 80 } }));
+    try std.testing.expect(isForbiddenPeerIp(.{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 169, 254, 169, 254 }, .port = 80 } }));
+
+    try std.testing.expect(parseHostPort("10.0.0.1/evil:80") == null);
+    try std.testing.expect(parseHostPort("user@10.0.0.1:80") == null);
+    try std.testing.expect(parseHostPort("10.0.0.1\r\n:80") == null);
+
+    try std.testing.expect(isValidEtag("\"abc123\""));
+    try std.testing.expect(!isValidEtag("\"abc\"\r\nX-Injected: 1"));
+    try std.testing.expect(!isValidEtag(""));
+
+    var head_buf: [1024]u8 = undefined;
+    const cfg: config.Config = .{ .s3_endpoint = "http://127.0.0.1:9000", .s3_bucket = "b" };
+    const ep = try parseEndpoint(cfg.s3_endpoint.?);
+    try std.testing.expectError(
+        StorageError.HttpError,
+        buildS3RequestHead(&head_buf, cfg, ep, "PUT", "/b/k", "", "bad\r\netag", null),
+    );
 }
