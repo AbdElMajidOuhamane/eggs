@@ -14,7 +14,7 @@ For the hands-on path, see [Build Your First AI Agent](../tutorials/build-your-f
 
 - **1 Agent = 1 Isolated Egg**: Conversation history, tool state, and memory live in `<egg_dir>/egg.db` — zero shared-database contention or cross-agent data leaks.
 - **Scale-to-Zero Memory**: Idle agents hibernate (`onHibernate` + `wal_checkpoint(TRUNCATE)`) and drop to **0 MiB RAM**, waking in a few milliseconds on the next message. `--max-active-eggs` bounds warm agents with LRU eviction; `--max-stored-eggs` bounds persisted agent directories per app (`507` for new IDs above the cap).
-- **Autonomous Wake-Ups**: `ctx.setAlarm(delayMs)` schedules retries, follow-ups, or periodic checks even after the agent has hibernated. With S3 enabled, control-API alarms are also replicated to `alarm.json` and discovered by other nodes.
+- **Autonomous Wake-Ups**: `ctx.setAlarm(delayMs)` schedules retries, follow-ups, or periodic checks even after the agent has hibernated. With S3 enabled, both `ctx.setAlarm(delayMs)` (replicated on warm sweep, hibernation, or migration) and control-API alarms persist to `alarm.json` and are discovered by other nodes.
 - **Kernel Guardrails**: Each agent runs under deny-by-default `--allow-read/write/net/env`, heap/CPU caps, optional `--worker-heap`/`--wall-timeout`/`--deny-net`, and Linux Landlock + seccomp-bpf (`--simple-sandbox`). Zygote/pool workers are scoped to the app eggs directory. Control routes require `--admin-token` on non-loopback hosts (or loopback + no `Origin`/cross-site when no token), and peer forwarding supports `--allow-peer` allowlisting plus forbidden-IP filtering.
 
 ## Secrets and Environment Isolation

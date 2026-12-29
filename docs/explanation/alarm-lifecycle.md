@@ -14,7 +14,7 @@ For task-focused steps, see [Schedule and Handle Alarms](../how-to/schedule-alar
 
 The daemon runs a 100 ms sweep timer:
 
-1. While an Egg is `warm`, each sweep reads `<egg_dir>/alarm.txt` if present and upserts its timestamp into `AlarmTable`.
+1. While an Egg is `warm`, each sweep reads `<egg_dir>/alarm.txt` if present and upserts its timestamp into `AlarmTable`. When S3 is enabled, the sweep also submits an `alarm.json` upload and deletes the local `alarm.txt` handoff file.
 2. Due alarms (`fire_at_ms <= wall-clock now`) are popped from the table, at most **16 per sweep**.
 3. `alarms_fired_total` increments as soon as an alarm is popped, even if delivery is skipped or fails.
 4. Dispatch behavior:
@@ -22,13 +22,14 @@ The daemon runs a 100 ms sweep timer:
    - **Hatching**: marks the slot's `pending_alarm` flag. Once the loopback port/worker is ready, it deletes local and remote alarm state and sends `POST /__eggs/alarm` (after waking waiting HTTP connections).
    - **Hibernating**: the popped alarm is discarded.
    - **Not resident**: the daemon evicts an LRU idle Egg if `--max-active-eggs` is at capacity, allocates a slot, and hatches the Egg (with the same S3 lease/pull flow as a request). Once immediately warm (pool/zygote), it deletes local/remote alarm state, sends `POST /__eggs/alarm`, and wakes parked SSE for that Egg; if spawned hatching, it sets `pending_alarm`. If the slot cannot be allocated, spawning fails, or another node owns the lease, the popped alarm is dropped.
-5. When a process exits, the daemon also reads `alarm.txt` (if present) and upserts it into `AlarmTable` before releasing the slot.
+5. When a process exits, the daemon also reads `alarm.txt` (if present) and upserts it into `AlarmTable` before releasing the slot; with S3 enabled, it replicates `alarm.json` and deletes local `alarm.txt`.
 
 ## Persistence, S3 Replication, and Cancellation
 
-- `ctx.setAlarm(delayMs)` writes `<egg_dir>/alarm.txt` directly from JS (single `fs.writeFile`, no temp/rename). It survives hibernation and is re-synced on future warm sweeps as long as the directory/file exists. Delays are clamped to `>= 0` and floored to an integer; the alarm fires on the wall clock, not a monotonic timer. `ctx.setAlarm` does **not** immediately upload `alarm.json` to S3.
-- `POST /_eggs/alarm/<id>?in_ms=<N>` (and the `/apps/<app>/...` variant) inserts/updates the alarm in the daemon's in-memory `AlarmTable`, writes `alarm.txt` atomically via temp file + rename if that Egg currently has a resident slot with a known directory, and when S3 is enabled also PUTs `/<bucket>/eggs/<app>/<id>/alarm.json` containing `{"app","id","fire_at_ms","region"}` (upload errors ignored).
+- `ctx.setAlarm(delayMs)` writes `<egg_dir>/alarm.txt` directly from JS (single `fs.writeFile`, no temp/rename). Without S3 it persists on disk across hibernation. With S3 enabled, the 100 ms warm sweep, hibernation reap, and migration replicate it to S3 `alarm.json` and delete local `alarm.txt` so stale local files cannot double-fire when an Egg migrates between nodes. Delays are clamped to `>= 0` and floored to an integer; the alarm fires on the wall clock, not a monotonic timer.
+- `POST /_eggs/alarm/<id>?in_ms=<N>` (and the `/apps/<app>/...` variant) inserts/updates the alarm in the daemon's in-memory `AlarmTable`. Without S3 it also writes `alarm.txt` atomically via temp file + rename if that Egg currently has a resident slot with a known directory. With S3 enabled it skips writing local `alarm.txt` and PUTs `/<bucket>/eggs/<app>/<id>/alarm.json` containing `{"app","id","fire_at_ms","region"}` (upload errors ignored).
 - `DELETE /_eggs/.../alarm/<id>` removes the in-memory entry, deletes `alarm.txt` if resident, and deletes remote `alarm.json` when S3 is enabled.
+- On S3 cold hatch (both sync and async paths), any stale local `alarm.txt` is deleted so `alarm.json` is the single durable source of truth. On migration release and `.owned_by_peer` redirects in S3 mode, stale local `AlarmTable` entries and `alarm.txt` are cleared.
 - `in_ms` is clamped to `MAX_ALARM_DELAY_MS` (365 days); missing/invalid/negative values are treated as `0`.
 - Without S3, control-API alarms for an Egg that has **never been hatched** exist only in the daemon's in-memory table and are lost on daemon restart. With S3 enabled, the remote `alarm.json` persists and another (or restarted) node can discover it via the periodic scan below.
 - `ctx.cancelAlarm()` only deletes `alarm.txt`. The warm sweep only upserts from the file; it does not remove existing `AlarmTable` entries when the file disappears. If the sweep already observed the file, use the control API `DELETE /_eggs/alarm/<id>` (or the app variant) to cancel the in-memory entry, file, and remote object together.
