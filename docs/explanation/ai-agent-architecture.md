@@ -13,9 +13,9 @@ For the hands-on path, see [Build Your First AI Agent](../tutorials/build-your-f
 ## Why `eggs` Fits AI Agents
 
 - **1 Agent = 1 Isolated Egg**: Conversation history, tool state, and memory live in `<egg_dir>/egg.db` — zero shared-database contention or cross-agent data leaks.
-- **Scale-to-Zero Memory**: Idle agents hibernate (`onHibernate` + `wal_checkpoint(TRUNCATE)`) and drop to **0 MiB RAM**, waking in a few milliseconds on the next message.
+- **Scale-to-Zero Memory**: Idle agents hibernate (`onHibernate` + `wal_checkpoint(TRUNCATE)`) and drop to **0 MiB RAM**, waking in a few milliseconds on the next message. `--max-active-eggs` bounds warm agents with LRU eviction; `--max-stored-eggs` bounds persisted agent directories per app (`507` for new IDs above the cap).
 - **Autonomous Wake-Ups**: `ctx.setAlarm(delayMs)` schedules retries, follow-ups, or periodic checks even after the agent has hibernated. With S3 enabled, control-API alarms are also replicated to `alarm.json` and discovered by other nodes.
-- **Kernel Guardrails**: Each agent runs under deny-by-default `--allow-read/write/net/env`, heap/CPU caps, optional `--worker-heap`/`--wall-timeout`/`--deny-net`, and Linux Landlock + seccomp-bpf (`--simple-sandbox`). Zygote/pool workers are scoped to the app eggs directory.
+- **Kernel Guardrails**: Each agent runs under deny-by-default `--allow-read/write/net/env`, heap/CPU caps, optional `--worker-heap`/`--wall-timeout`/`--deny-net`, and Linux Landlock + seccomp-bpf (`--simple-sandbox`). Zygote/pool workers are scoped to the app eggs directory. Control routes require `--admin-token` on non-loopback hosts (or loopback + no `Origin`/cross-site when no token), and peer forwarding supports `--allow-peer` allowlisting plus forbidden-IP filtering.
 
 ## Secrets and Environment Isolation
 
@@ -27,7 +27,7 @@ Active HTTP `fetch` requests and open WebSockets increment `in_flight`, so an Eg
 
 ## Multi-Node Scale
 
-Enable `--s3-endpoint`, `--s3-bucket`, `--node-id`, `--advertise-addr`, `--region`, and `--region-peer` so agent SQLite state syncs to S3/R2 (snapshots + WAL segments/manifests), alarms replicate, and requests transparently forward to the node holding the agent's TTL-renewed lease (or the target region peer via `X-Egg-Region`/`region=`). `ctx.setAlarm` state and tool context live in `<egg_dir>/egg.db`; live migration is available via `POST /_eggs/migrate/<id>?region=<name>`. The lease and snapshot model is described in [S3 Leases and Snapshots](s3-leases-and-snapshots.md); setup steps are in [Sync State with S3](../how-to/sync-state-with-s3.md).
+Enable `--s3-endpoint`, `--s3-bucket`, `--node-id`, `--advertise-addr`, `--region`, and `--region-peer` so agent SQLite state syncs to S3/R2 (snapshots + `snapshot.json` + WAL segments/manifests), alarms replicate, and requests transparently forward to the node holding the agent's TTL-renewed lease (or the target region peer via `X-Egg-Region`/`region=`). Add `--allow-peer <host:port>` entries to allowlist peer destinations (region peers are implicitly allowed; forbidden IP ranges are always rejected). `ctx.setAlarm` state and tool context live in `<egg_dir>/egg.db`; live migration is available via `POST /_eggs/migrate/<id>?region=<name>`. The lease and snapshot model is described in [S3 Leases and Snapshots](s3-leases-and-snapshots.md); setup steps are in [Sync State with S3](../how-to/sync-state-with-s3.md) and [Configure Permissions and Sandboxing](../how-to/configure-permissions.md).
 
 ## Related
 

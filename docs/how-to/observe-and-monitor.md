@@ -9,7 +9,7 @@ audience: competent users
 
 This guide shows how to configure `eggs` logging, scrape its Prometheus metrics, and inspect stats and live Egg state. For complete field tables, see the [Observability reference](../reference/observability.md).
 
-**Prerequisites:** a running `eggs` daemon. If `--admin-token` is set, include `Authorization: Bearer <secret>` on control routes (`/_eggs/stats`, `/metrics`, `/list`, `/deploy`, hibernate, alarm, and migrate).
+**Prerequisites:** a running `eggs` daemon. If `--admin-token` is set, include `Authorization: Bearer <secret>` on control routes (`/_eggs/stats`, `/metrics`, `/list`, `/deploy`, hibernate, alarm, and migrate). Without `--admin-token`, those protected routes (including stats, metrics, and list) only work when bound to loopback and reject any non-empty `Origin`/cross-site request with `403`.
 
 ## 1. Configure Log Output
 
@@ -25,7 +25,7 @@ Each JSONL line looks like:
 {"ts":1766000000000,"node":"node-1","event":"egg_hatch","app":"default","egg":"alpha","port":19000,"pid":1234,"epoch":1}
 ```
 
-**Success check:** new lifecycle events appear as JSON objects on `stderr`.
+**Success check:** new lifecycle events appear as JSON objects on `stderr`. In pretty TTY mode, lifecycle events render as aligned lines with badges such as `HATCH`, `HIBERNATE`, `DEPLOY`, `FORWARD`, `CRASH`, and `ERROR`; the startup card shows the backend/sandbox, `listen`, `apps`, `state`, optional `scope` line, and `auth` status.
 
 ## 2. Scrape Prometheus Metrics
 

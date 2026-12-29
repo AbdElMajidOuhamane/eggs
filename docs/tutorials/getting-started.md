@@ -11,12 +11,19 @@ In this tutorial you will install `eggs`, run a SQLite-backed counter Egg, hatch
 
 ## Installation
 
-1. **Install Fairyfly (`ff` 0.6.0+)**:
-   ```sh
-   curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/ff/main/install.sh | sh
-   ```
-   `eggs` resolves `ff` at startup by checking `PATH`, then next to the `eggs` binary, then `~/.local/bin/ff`, and verifies that `ff --version` reports at least 0.6.0. Pass `--ff-bin /path/to/ff` to use a specific binary.
-2. **Download the `eggs` release archive** for your platform (`linux-x86_64`, `linux-aarch64`, or `macos-aarch64`) and extract the `eggs` binary (plus `seccomp-iouring.json` for Linux Docker). Put `eggs` on your `PATH`.
+### Prebuilt standalone binary (recommended)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/eggs/main/install.sh | sh
+```
+
+This verifies the SHA-256 checksum and installs the standalone `eggs` binary (with Fairyfly `ff` embedded) to `~/.local/bin/eggs`. On Linux you can choose the `epoll` fallback with `EGGS_BACKEND=epoll`. Update anytime with `eggs upgrade` (or check without installing via `eggs upgrade --check`).
+
+If you already have Fairyfly (`ff` 0.6.0+) installed, `eggs` uses it automatically (checking `PATH`, then next to the `eggs` binary, then `~/.local/bin/ff`, verifying `ff --version >= 0.6.0`). Otherwise it extracts the embedded `ff` into `~/.cache/eggs/` (falling back to `<data_dir>/.runtime/`). Pass `--ff-bin /path/to/ff` to override.
+
+### Manual archive or source build
+
+Download the release archive for your platform (`eggs-linux-x86_64.tar.gz`, `eggs-linux-aarch64.tar.gz`, `eggs-macos-aarch64.tar.gz`, or `eggs-macos-x86_64.tar.gz`; Linux `eggs-<arch>-epoll.tar.gz` archives are also published) and extract `eggs` (plus `seccomp-iouring.json` from Linux `io_uring` archives for Docker), or build from source with `zig build -Doptimize=ReleaseFast` (slim `< 1 MB`, requires external `ff` 0.6.0+) or `make build-standalone-local`.
 
 The Fairyfly bootstrappers (`runtime/egg_boot.js` and `runtime/egg_pool_worker.js`) are embedded in the `eggs` binary and materialized into `<data_dir>/.runtime/` on startup, so no separate runtime files are required. Use `--boot-js <path>` or `--pool-boot-js <path>` only to override the embedded scripts with custom ones. Run `eggs --version` (or `eggs version`) to check the installed build.
 
@@ -91,7 +98,7 @@ curl -s http://127.0.0.1:8787/eggs/alpha/count
 
 Requests that arrive while an Egg is briefly in state `hibernating` receive `503 {"error":"egg is hibernating, retry shortly"}`. Once the process exits and the next 100 ms sweep clears the slot, the next request hatches a fresh process.
 
-To protect control routes, add `--admin-token <secret>` and send `Authorization: Bearer <secret>` on `/_eggs/*` routes other than health. Without `--admin-token`, mutating control routes (deploy, hibernate, alarm, migrate) are only allowed on a loopback bind host and reject cross-origin browser requests. Egg routes themselves are not protected by `--admin-token`.
+To protect control routes, add `--admin-token <secret>` and send `Authorization: Bearer <secret>` on `/_eggs/*` routes other than health. Without `--admin-token`, all protected control routes (including read-only stats, metrics, and list, plus deploy, hibernate, alarm, and migrate) are only allowed on a loopback bind host and reject requests with any non-empty `Origin` header or `Sec-Fetch-Site: cross-site`. Egg routes themselves are not protected by `--admin-token`.
 
 ## 2. Inspect Local State on Disk
 
@@ -136,7 +143,7 @@ released_ms=123456999
 state=hibernated
 ```
 
-With S3 sync enabled, remote objects also exist under `/<bucket>/eggs/<app>/<id>/`: an active `lease.json` (with `region` and `expires_ms` TTL), `egg.db` snapshot, `manifest.json`, optional WAL segments under `wal/<base_epoch>/<seq>.wal`, and optional `alarm.json` (the app segment is literally `default` for the default app). See [S3 Leases and Snapshots](../explanation/s3-leases-and-snapshots.md) and the [limits reference](../reference/limits-and-defaults.md#remote-object-keys).
+With S3 sync enabled, remote objects also exist under `/<bucket>/eggs/<app>/<id>/`: an active `lease.json` (with `region` and `expires_ms` TTL), `egg.db` snapshot, `snapshot.json` snapshot-epoch marker, `manifest.json`, optional WAL segments under `wal/<base_epoch>/<seq>.wal`, and optional `alarm.json` (the app segment is literally `default` for the default app). See [S3 Leases and Snapshots](../explanation/s3-leases-and-snapshots.md) and the [limits reference](../reference/limits-and-defaults.md#remote-object-keys).
 
 ## 3. Run Multi-App Mode (HTTP + WebSockets + Alarms)
 
@@ -190,7 +197,9 @@ Try the newer scaling and connection features:
 - **Pre-warmed zygotes and LRU eviction:** add `--zygote-pool 2 --max-active-eggs 2`; watch `eggs_zygote_claims_total` and `eggs_evictions_total` in `/_eggs/metrics`.
 - **WS/SSE hibernation:** add `--ws-hibernate-ms 400 --idle-ms 400`; keep a WebSocket open idle and watch the Egg hibernate while pings still get pongs locally and the next message wakes it.
 - **Pool isolation:** run with `--isolation=pool --pool-workers 2`; multiple Eggs share worker processes with per-Egg SQLite/ctx isolation.
-- **Multi-node region routing and migration:** see [Sync State with S3](../how-to/sync-state-with-s3.md).
+- **Storage quota:** add `--max-stored-eggs 2`; after two Egg directories exist in the app, a new Egg ID returns `507 {"error":"max stored eggs quota exceeded"}` while existing IDs keep working.
+- **Multi-node region routing and migration:** see [Sync State with S3](../how-to/sync-state-with-s3.md) and [Configure Permissions and Sandboxing](../how-to/configure-permissions.md) for `--allow-peer` peer allowlisting.
+- **Build, test, fuzz, and benchmark:** see [Build, Test, and Benchmark](../how-to/build-test-and-benchmark.md).
 
 ## Next steps
 

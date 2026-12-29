@@ -53,7 +53,7 @@ curl -s -X POST "http://127.0.0.1:8787/_eggs/alarm/alpha?in_ms=500"
 curl -s -X DELETE "http://127.0.0.1:8787/_eggs/alarm/alpha"
 ```
 
-Missing, invalid, or negative `in_ms` is treated as `0` (fire immediately); values are capped at 365 days (`MAX_ALARM_DELAY_MS`). When `--admin-token` is set, these routes require `Authorization: Bearer <secret>`. Without a token, mutating control routes require a loopback bind host and reject cross-origin browser requests with `403`.
+Missing, invalid, or negative `in_ms` is treated as `0` (fire immediately); values are capped at 365 days (`MAX_ALARM_DELAY_MS`). When `--admin-token` is set, these routes require `Authorization: Bearer <secret>`. Without a token, control routes require a loopback bind host and reject any request with a non-empty `Origin` header or `Sec-Fetch-Site: cross-site` with `403`.
 
 When S3 is configured, the control API also writes/deletes `/<bucket>/eggs/<app>/<id>/alarm.json`; other nodes can discover it via the `--alarm-scan-ms` `ListObjectsV2` scan.
 

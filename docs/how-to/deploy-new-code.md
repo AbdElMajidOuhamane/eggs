@@ -50,7 +50,7 @@ curl -s -H "Authorization: Bearer my-secret" http://127.0.0.1:8787/_eggs/metrics
 - `--entry` is validated by the **daemon** relative to the daemon's CWD; a path that only exists on the CLI machine returns `404 {"error":"entry file not found"}`.
 - The CLI rejects `https://` targets. Put TLS termination in front and deploy over a local HTTP tunnel or loopback if needed.
 - Query parameters are not URL-encoded or decoded. Avoid `&`, spaces, and other URL-special characters in entry paths sent via deploy.
-- Deploy is a mutating control route: without `--admin-token` it is only allowed when the daemon binds to a loopback host and rejects cross-origin browser requests with `403`.
+- Deploy is a protected control route: without `--admin-token` it is only allowed when the daemon binds to a loopback host and the request has no non-empty `Origin` header and no `Sec-Fetch-Site: cross-site`; otherwise it returns `403`.
 
 ## Related
 

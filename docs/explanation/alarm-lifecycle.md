@@ -35,7 +35,7 @@ The daemon runs a 100 ms sweep timer:
 
 ## Remote Alarm Discovery (S3)
 
-When S3 is enabled and `--alarm-scan-ms > 0` (default 5000 ms), `sweepRemoteAlarms` periodically sends `GET /<bucket>?list-type=2&prefix=eggs%2F` (ListObjectsV2), parses up to 32 `<Key>` entries matching the exact shape `eggs/<app>/<id>/alarm.json` with valid app/Egg names, skips Eggs already resident or already in `AlarmTable`, and pulls `fire_at_ms` into the table. This is how a node that did not receive the original request can discover and fire a crashed node's alarm (for example after a `SIGKILL`).
+When S3 is enabled and `--alarm-scan-ms > 0` (default 5000 ms), `sweepRemoteAlarms` periodically sends `GET /<bucket>?list-type=2&prefix=eggs%2F` (ListObjectsV2), parses up to 32 `<Key>` entries matching the exact shape `eggs/<app>/<id>/alarm.json` with valid app/Egg names, skips unknown apps (apps not registered on this daemon), skips Eggs already resident or already in `AlarmTable`, and pulls `fire_at_ms` into the table. This is how a node that did not receive the original request can discover and fire a crashed node's alarm (for example after a `SIGKILL`).
 
 At hatch completion, if there is no pending local alarm, the daemon also calls `pullRemoteAlarm` and upserts a remote alarm for that Egg into `AlarmTable`.
 

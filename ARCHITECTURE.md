@@ -1,6 +1,6 @@
 # `eggs` Architecture
 
-`eggs` is a single-binary Zig + `libxev` stateful actor daemon built for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime. It uses Fairyfly's process-level isolation model without modifying the runtime; `runtime/egg_boot.js` runs inside each `ff` process and adapts `http.serve`, `Database`, `fs`, and WebSockets to the daemon's protocol. An opt-in multiplexed mode (`--isolation=pool`) uses `runtime/egg_pool_worker.js` to share `ff` workers across multiple Eggs. Both bootstrappers are embedded into the binary at build time (`src/lifecycle/runtime_assets.zig`) and materialized into `<data_dir>/.runtime/` at startup unless overridden with `--boot-js` / `--pool-boot-js`.
+`eggs` is a single-binary Zig + `libxev` stateful actor daemon built for the **Fairyfly (`ff`)** JavaScript/TypeScript runtime. It uses Fairyfly's process-level isolation model without modifying the runtime; `runtime/egg_boot.js` runs inside each `ff` process and adapts `http.serve`, `Database`, `fs`, and WebSockets to the daemon's protocol. An opt-in multiplexed mode (`--isolation=pool`) uses `runtime/egg_pool_worker.js` to share `ff` workers across multiple Eggs. Both bootstrappers are embedded into the binary at build time (`src/lifecycle/runtime_assets.zig`) and materialized into `<data_dir>/.runtime/` at startup unless overridden with `--boot-js` / `--pool-boot-js`. Standalone release builds can also embed the `ff` binary via `-Dembed-ff=<path|auto>`.
 
 ---
 
@@ -11,16 +11,16 @@
 | **Language / Event Loop** | **Zig 0.17.1 + `libxev`**: Linux `io_uring` by default (or `epoll` with `-Dio_uring=false`), non-Linux native `libxev` backend (kqueue on macOS) |
 | **Unit of Compute** | **Egg** keyed by `(app_name, egg_id)` |
 | **Isolation Boundary** | Default **dedicated `ff` OS process** per active Egg slot, running `runtime/egg_boot.js`. Optional `--isolation=pool` multiplexes Eggs across bounded `ff` worker processes (`runtime/egg_pool_worker.js`) with per-Egg `ctx`/SQLite contexts. Optional `--zygote-pool` keeps pre-imported standby `ff` processes per app for fast activation |
-| **Runtime Assets & Startup** | Bootstrapper scripts are embedded via `@embedFile` and materialized atomically to `<data_dir>/.runtime/{egg_boot.js,egg_pool_worker.js}` (`--boot-js`/`--pool-boot-js` override). Startup auto-detects `ff` on `PATH`, next to the `eggs` binary, or `~/.local/bin/ff`, validates `ff --version` ≥ `0.6.0` (`MIN_FF_VERSION`), and exits with hints on not-found/invalid/too-old runtimes. `eggs version` / `-v` / `-V` / `--version` print `eggs <version> (<os>-<arch>)` from `build.zig.zon` |
-| **Capability Security** | Fairyfly deny-by-default `--allow-read/write/net/env` + resource caps + Linux `--simple-sandbox` (Landlock + seccomp, default on Linux, disabled by `--no-sandbox`). Standby zygotes/pool workers are scoped to the app's eggs directory. Client forwards strip `X-Eggs-Internal-Token`; each process gets a random internal token |
+| **Runtime Assets & Startup** | Bootstrapper scripts are embedded via `@embedFile` and materialized atomically to `<data_dir>/.runtime/{egg_boot.js,egg_pool_worker.js}` (`--boot-js`/`--pool-boot-js` override). Startup auto-detects `ff` on `PATH`, next to the `eggs` binary, or `~/.local/bin/ff`, validates `ff --version` ≥ `0.6.0` (`MIN_FF_VERSION`), and on standalone builds (`-Dembed-ff`) falls back to atomically extracting the embedded `ff` binary (`0755`, SHA-256 content-hashed) to `$HOME/.cache/eggs/ff-<hash16>` (or `<data_dir>/.runtime/ff-<hash16>` if `HOME` is unset/unwritable). Exits with hints on not-found/invalid/too-old runtimes. `eggs version` / `-v` / `-V` / `--version` print `eggs <version> (<os>-<arch>)` (plus ` +embedded-ff` on standalone builds) from `build.zig.zon`. `eggs upgrade [--check] [--require-sig] [--pubkey <64-hex>]` self-updates from GitHub Releases with constant-time SHA-256 and optional Ed25519 manifest signature verification (`src/core/upgrade.zig`) |
+| **Capability Security** | Fairyfly deny-by-default `--allow-read/write/net/env` + resource caps + Linux `--simple-sandbox` (Landlock + seccomp, default on Linux, disabled by `--no-sandbox`). Standby zygotes/pool workers are scoped to the app's eggs directory. Client forwards strip `X-Eggs-Internal-Token`; each process gets a random internal token (constant-time compared). Protected control routes require `--admin-token`, or else a loopback bind host with no `Origin`/cross-site fetch. Strict HTTP request validation (methods/targets/headers, `..` traversal and malformed percent escapes) rejects malformed requests with `400`; internal `/__eggs` paths are blocked after percent-decoding, leading-slash collapsing, and case-folding (`404`). Peer forwarding enforces `--allow-peer` allowlisting and forbidden-IP filtering (`0.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/3`, `::`, `fe80::/10`, `ff00::/8`, IPv4-mapped). `--max-stored-eggs` bounds stored Egg directories per app (`507` when exceeded) |
 | **Orphan Prevention** | `FF_WATCH_PARENT=<eggs_pid>` passed in the child environment |
 | **Per-Egg Storage** | Private SQLite database `<egg_dir>/egg.db`, opened with `Database.open` + `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`; bootstrapper runs `PRAGMA wal_checkpoint(PASSIVE)` on checkpoint/`ctx.backup()`/`ctx.serialize()` and `PRAGMA wal_checkpoint(TRUNCATE)` + `db.close()` on hibernate |
 | **Coordination / Fencing** | Local monotonic epoch `<egg_dir>/lease.txt`; optional remote S3/R2 `lease.json` with `If-None-Match` / `If-Match` CAS, `expires_ms` TTL (60 s, renewed every 20 s), region/address metadata, peer discovery, and lease fencing on TTL expiry or CAS loss |
-| **Snapshot & WAL Sync** | S3/R2 path-style HTTP/1.1 & HTTPS with optional AWS SigV4. Objects: `lease.json`, `egg.db` snapshot (32 MB cap), `manifest.json`, incremental `wal/<base_epoch>/<seq>.wal` segments with checksum validation, and `alarm.json`. Snapshots reset the manifest; pulls replay/validate WAL tail |
+| **Snapshot & WAL Sync** | S3/R2 path-style HTTP/1.1 & HTTPS with optional AWS SigV4, 10 s connect/send/receive timeouts, ETag validation. Objects: `lease.json`, `egg.db` snapshot (32 MB cap), `snapshot.json` (`{"epoch":N}`), `manifest.json`, incremental `wal/<base_epoch>/<seq>.wal` segments with checksum validation, and `alarm.json`. Snapshots write `snapshot.json` and reset the manifest; pulls validate WAL tail (max 128 segments / 32 MB total, manifest epoch must be older than the current lease and not older than `snapshot.json`) |
 | **Streaming & WebSockets** | Fixed-buffer HTTP/1.1 streaming (request `Content-Length` ≤ 4 MB, arbitrary response size), upstream keep-alive socket pool (`UpstreamPool`, framed responses), bidirectional raw WebSocket tunnel, and idle WS/SSE hibernation proxy (`--ws-hibernate-ms`) with local WS ping/pong, SSE keepalive comments, and a bounded wake queue |
 | **Scheduled Wake-Ups** | SoA `AlarmTable` + `<egg_dir>/alarm.txt`, `ctx.setAlarm(ms)` / `onAlarm(ctx)`, 100 ms sweep, S3 `alarm.json` replication and periodic `ListObjectsV2` discovery |
-| **Multi-App & Routing** | `--entry` default app + up to 15 `--app <name>=<path>` flags (`MAX_APPS = 16` total including `default`); region affinity via `X-Egg-Region`/`region=` and `--region-peer`; live-migration release endpoint |
-| **Scale / Eviction** | `--max-active-eggs` caps warm/hatching Eggs and evicts the least-recently-active idle warm Egg before hatching a new one; `--zygote-pool` warms standby processes |
+| **Multi-App & Routing** | `--entry` default app + up to 15 `--app <name>=<path>` flags (`MAX_APPS = 16` total including `default`); region affinity via `X-Egg-Region`/`region=` and `--region-peer`; `--allow-peer` peer destination allowlisting (max 16, region peers implicit); live-migration release endpoint |
+| **Scale / Eviction** | `--max-active-eggs` caps warm/hatching Eggs and evicts the least-recently-active idle warm Egg before hatching a new one; `--max-stored-eggs` caps stored Egg directories per app (existing Egg IDs exempt, `507` when full); `--zygote-pool` warms standby processes |
 
 ---
 
@@ -98,12 +98,12 @@ Path resolution: the entry path and any explicit `--boot-js`/`--pool-boot-js` ov
    - `UpstreamPool` is a fixed `[MAX_CONNS]` SoA array of idle keep-alive sockets keyed by `(port, epoch)` with idle timestamps and hit/miss counters; no heap allocation.
    - `HibernatedConnQueue` is a fixed 16 KB ring buffer holding up to 16 WS frames per parked connection.
 2. **Compile-Time Caps (`src/core/config.zig`)**
-   - `MAX_EGGS = 128`, `MAX_CONNS = 128`, `MAX_APPS = 16`, `MAX_REGION_PEERS = 16`, `MAX_ALARMS = 256`, `MAX_EGG_ID_LEN = 64`, `MAX_APP_NAME_LEN = 32`.
+   - `MAX_EGGS = 128`, `MAX_CONNS = 128`, `MAX_APPS = 16`, `MAX_REGION_PEERS = 16`, `MAX_ALLOWED_PEERS = 16`, `MAX_WAL_SEGMENTS = 128`, `MAX_ALARMS = 256`, `MAX_EGG_ID_LEN = 64`, `MAX_APP_NAME_LEN = 32`.
    - `READ_BUF_SIZE = 32768`, `WRITE_BUF_SIZE = 65536`, `MAX_REQ_BODY_BYTES = 4 * 1024 * 1024`, `MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024`, `MAX_PATH_BYTES = 1024`, `MAX_ADMIN_TOKEN_LEN = 256`, `MAX_KEEP_ALIVE_REQS = 4096`, `MAX_ALARM_DELAY_MS = 365 d`.
-   - Other modules define `MAX_ZYGOTES = 64` (`zygote.zig`), `MAX_POOL_WORKERS = 16` (`worker_pool.zig`), `MAX_MIGRATIONS = 32` (`migration.zig`), `MAX_WAKE_QUEUE_BYTES = 16384` / `MAX_WAKE_QUEUE_FRAMES = 16` (`ws_sse.zig`), and `MAX_WAL_FRAMES = 4096` (`wal.zig`).
+   - Other modules define `MAX_ZYGOTES = 64` (`zygote.zig`), `MAX_POOL_WORKERS = 16` (`worker_pool.zig`), `MAX_MIGRATIONS = 32` (`migration.zig`), `MAX_WAKE_QUEUE_BYTES = 16384` / `MAX_WAKE_QUEUE_FRAMES = 16` (`ws_sse.zig`), `MAX_WAL_FRAMES = 4096` (`wal.zig`), and `MAX_ETAG_LEN = 128` (`s3.zig`). Request validation in `http.zig` caps paths at 256 segments.
    - Timers/timeouts: `SWEEP_INTERVAL_MS = 100` (idle hibernation, backups, alarms, remote alarm scan, WS/SSE hibernation, lease renew, stalled-conn checks), `HATCH_PROBE_INTERVAL_MS = 1` (dedicated `hatch_timer`, active only while an Egg is hatching), `HATCH_TIMEOUT_MS = 5000`, `HIBERNATE_GRACE_MS = 2000`, `HEADER_READ_TIMEOUT_MS = 10000`, `BODY_IO_TIMEOUT_MS = 30000`, `KEEP_ALIVE_IDLE_TIMEOUT_MS = 15000`, `UPSTREAM_POOL_IDLE_MS = 10000`, `S3_IO_TIMEOUT_SEC = 10`, `INTERNAL_IO_TIMEOUT_SEC = 2`, `LEASE_TTL_MS = 60000`, `LEASE_RENEW_MS = 20000`, `WS_HIBERNATE_KEEPALIVE_MS = 15000`.
 3. **Struct-of-Arrays (SoA) Tables**
-   - `src/lifecycle/egg_table.zig`: hot columns `states`, `app_idx`, `ports`, `in_flight`, `pids`, `last_active_ms`, `hatch_started_ms`, `hibernate_started_ms`, `last_backup_ms`, `last_lease_renew_ms`, `lease_expires_wall_ms`, `snapshot_base_epoch`, `wal_seq`, `wal_offset`, `reload_pending`, `epochs`; cold columns `ids`, `egg_dirs`, `etags`, `internal_tokens`; plus `StaticSlotPool(MAX_EGGS)` and counters.
+   - `src/lifecycle/egg_table.zig`: hot columns `states`, `app_idx`, `ports`, `in_flight`, `pids`, `last_active_ms`, `hatch_started_ms`, `hibernate_started_ms`, `last_backup_ms`, `last_lease_renew_ms`, `lease_expires_wall_ms`, `snapshot_base_epoch`, `wal_seq`, `wal_offset`, `reload_pending`, `epochs`, `slot_gen`; cold columns `ids`, `egg_dirs`, `etags`, `internal_tokens`; plus `StaticSlotPool(MAX_EGGS)` and counters. `slot_gen` increments on every slot allocation so stale connections/keep-alive sockets cannot reference a reused slot.
    - `src/lifecycle/alarm.zig`: hot columns `active`, `app_idx`, `fire_at_ms`; cold columns `ids`; `active_count`, `fired_total`.
    - `src/net/upstream_pool.zig`: `in_use`, `ports`, `epochs`, `fds`, `idle_since_ms`; counters.
    - `src/lifecycle/zygote.zig`: `states`, `app_idx`, `ports`, `pids`, `ready_fds`, `started_ms`, `tokens`; counters.
@@ -127,7 +127,7 @@ All networking and lifecycle orchestration run on a single-threaded `xev.Loop` (
 
 ### Connection State Machine (`ConnState`)
 
-`ConnState` has 15 byte-sized states: `free`, `reading_client`, `waiting_hatch`, `connecting_upstream`, `writing_upstream`, `streaming_req_body`, `writing_req_body`, `reading_upstream`, `writing_client`, `tunneling`, `closing`, `parked_ws_sse`, `waking_ws_sse`, `reconnecting_ws_sse`, `draining_ws_sse_wake`.
+`ConnState` has 16 byte-sized states: `free`, `reading_client`, `waiting_hatch`, `connecting_upstream`, `writing_upstream`, `streaming_req_body`, `writing_req_body`, `reading_upstream`, `writing_client`, `tunneling`, `closing`, `parked_ws_sse`, `waking_ws_sse`, `reconnecting_ws_sse`, `draining_ws_sse_wake`, `parking_ws_sse`. `Conn` also tracks `egg_gen` (slot generation), `has_parsed`, `direct_keep_alive`, `header_start_ms`, `park_closing_upstream`, `park_wake_pending`, `pong_in_flight`, dedicated `pong_comp`/`pong_buf` (132 bytes) for serialized parked pong/keepalive writes, and the existing read/write/wake buffers.
 
 ```text
 free ──▶ reading_client
@@ -146,26 +146,29 @@ reading_upstream ──▶ writing_client ──(framed Content-Length complete)
                                        │                                    client keep-alive reuse or close
                                        └──(upstream EOF)──▶ closing ──▶ free
 
-tunneling / reading_upstream(SSE) ──(ws_hibernate_idle_ms idle)──▶ parked_ws_sse
+tunneling / reading_upstream(SSE) ──(ws_hibernate_idle_ms idle)──▶ parking_ws_sse
+parking_ws_sse ──(upstream closed, active comps drained)──▶ parked_ws_sse
 parked_ws_sse ──(WS data frame / SSE egg wake)──▶ waking_ws_sse ──▶ reconnecting_ws_sse
 reconnecting_ws_sse ──(101 / 200)──▶ draining_ws_sse_wake ──▶ tunneling / reading_upstream
 ```
 
 ### Forwarding, Routing & Rewriting (`src/net/http.zig`)
 
-- `parseRequest` scans headers case-insensitively, extracts `Content-Length`, `Connection`, `Upgrade`, `Accept` (`wants_sse`), `Origin`, `Sec-Fetch-Site`, `Authorization`, `X-Egg-Id`, `X-Egg-App`, `X-Eggs-Forwarded`, `X-Egg-Region`, and rejects malformed request lines/headers, duplicate `Content-Length`, and any `Transfer-Encoding` (`400`); rejects `Content-Length > 4 MB` (`413`), and decides `keep_alive` (default true only for exact `HTTP/1.1`; `Connection: close`/`keep-alive` overrides).
-- `matchRoute` checks `/_eggs/*` control routes, then `/apps/<app>/eggs/<id>`, then `/eggs/<id>`, then the `X-Egg-Id` header route. Path routes strip everything up to and including `<id>` as the forwarded target; if nothing remains the target is `/`, and a query-only target gets a leading `/` prepended in the rewritten request line. Egg routes whose target is `/__eggs` or `/__eggs/*` return `not_found` (404).
+- `parseRequest` validates the request line strictly: method must be 1..32 RFC 7230 token chars; target must be origin-form starting `/` with bytes `0x21`–`0x7e`, at most 256 path segments, no raw/percent-encoded `..` segments, no malformed `%` escapes, and no percent-decoded NUL/control bytes; version must start with `HTTP/1.`. It scans headers case-insensitively (valid token names, no control values except tab), extracts `Content-Length`, `Connection`, `Upgrade`, `Accept` (`wants_sse`), `Origin`, `Sec-Fetch-Site`, `Authorization`, `X-Egg-Id`, `X-Egg-App`, `X-Eggs-Forwarded`, `X-Egg-Region`, and rejects malformed request lines/headers, duplicate `Content-Length`, and any `Transfer-Encoding` (`400`); rejects `Content-Length > 4 MB` (`413`), and decides `keep_alive` (default true only for exact `HTTP/1.1`; `Connection: close`/`keep-alive` overrides).
+- `matchRoute` checks `/_eggs/*` control routes, then `/apps/<app>/eggs/<id>`, then `/eggs/<id>`, then the `X-Egg-Id` header route. Path routes strip everything up to and including `<id>` as the forwarded target; if nothing remains the target is `/`, and a query-only target gets a leading `/` prepended in the rewritten request line. `isInternalPath` percent-decodes the path (malformed escapes count as internal), collapses repeated leading slashes, compares `/__eggs` case-insensitively, and matches `/__eggs` or `/__eggs/*`; any matching Egg route returns `not_found` (404).
 - `buildRewriteRequest` writes the rewritten request head into `write_buf`, copies original headers (skipping `Connection` for non-WebSockets, always skipping `X-Eggs-Forwarded` and `X-Eggs-Internal-Token`, and skipping `X-Egg-Id`/`X-Egg-Dir` for path routes), adds `X-Egg-Id` (and `X-Egg-Dir` in pool mode) for path routes, adds `X-Eggs-Forwarded: 1` for peer forwards, adds `Connection: keep-alive` or `Connection: close` for non-WebSockets, and appends any body bytes already in the read buffer.
 - Request body bytes still unread are streamed in ≤32 KB chunks (`streaming_req_body` ↔ `writing_req_body`) using `read_buf`. Unexpected EOF returns `400`.
-- Region affinity: when a cold Egg route is not forwarded and carries a valid `X-Egg-Region` (or `region=` query) that differs from `cfg.region` and maps to `--region-peer`, the daemon forwards to the S3 lease owner (if present) or the configured region peer instead of allocating locally.
-- Internal control auth: `routeRequiresAuth` covers stats, metrics, list, deploy, hibernate, alarm, and migrate. Without `--admin-token`, mutating routes (`deploy`, hibernate, alarm set/cancel, migrate) reject non-loopback binds and cross-origin requests with `403`.
+- Region affinity: when a cold Egg route is not forwarded and carries a valid `X-Egg-Region` (or `region=` query) that differs from `cfg.region` and maps to `--region-peer`, the daemon forwards to the S3 lease owner (if allowed by `--allow-peer`) or the configured region peer instead of allocating locally.
+- Internal control auth: `routeRequiresAuth` covers stats, metrics, list, deploy, hibernate, alarm, and migrate. With `--admin-token`, those routes require the bearer token (`401` on failure). Without `--admin-token`, **all** of those routes (including read-only stats/metrics/list) reject non-loopback binds and any non-empty `Origin` / `Sec-Fetch-Site: cross-site` request with `403`. `/__eggs/health`, Egg routes, and unmatched routes remain public.
+- Quota: `handleEggRoute` maps hatch error `StorageQuotaExceeded` (from `lease.checkStorageQuota` during process/zygote/pool hatch) to `507 {"error":"max stored eggs quota exceeded"}`; existing Egg directories bypass the quota check.
 
 ### Response Framing, Upstream Keep-Alive Pool
 
 - `parseResponseHead` (`src/net/http.zig`) parses HTTP/1.x status, `Content-Length`, `Transfer-Encoding` (chunked), `Connection` close/keep-alive, and SSE (`Content-Type` contains `text/event-stream`); duplicate `Content-Length` or malformed heads are invalid (`502`).
-- Upstream responses are read into `write_buf` (≤64 KB chunks) and streamed to the client. If the response is not chunked, not SSE, not `101`, and has `Content-Length`, `eggs` tracks exact remaining body bytes (`resp_framed`); once complete, it can release the upstream socket into the pool and either reuse the client socket (when request was keep-alive, response was not `Connection: close`, and `keep_alive_count < MAX_KEEP_ALIVE_REQS = 4096`) or close. Otherwise `http.injectConnectionClose` rewrites/inserts `Connection: close` and the connection closes after upstream EOF. Total response size is unbounded; only the chunk buffer is fixed. Invalid or empty upstream responses return `502` unless a stale pooled socket can be retried.
+- Upstream responses are read into `write_buf` (≤64 KB chunks) and streamed to the client. If the response is not chunked, not SSE, not `101`, and has `Content-Length`, `eggs` tracks exact remaining body bytes (`resp_framed`); once complete, it releases the upstream socket into the pool only if `upstream_keep_alive`, the connection's `egg_gen` still matches the live slot generation, and the slot is still `warm`. Client keep-alive reuse on framed responses also requires `parsed.keep_alive`, response not `Connection: close`, `keep_alive_count < MAX_KEEP_ALIVE_REQS = 4096`, no remaining request body, and no buffered bytes beyond `header_end + body_in_head`. Otherwise `http.injectConnectionClose` rewrites/inserts `Connection: close` and the connection closes after upstream EOF. Total response size is unbounded; only the chunk buffer is fixed. Invalid or empty upstream responses return `502` unless a stale pooled socket can be retried.
+- Direct responses (`sendText`) only keep the connection alive when `canReuseAfterDirectResponse` holds: request parsed, no upstream, request keep-alive, reuse count below limit, no unread body (`req_body_remaining == 0`), and `read_len == header_end + content_length` (no trailing/pipelined bytes); early parse errors (`400`/`413`/`431`) have `has_parsed == false` and therefore always close with `Connection: close`.
 - Upstream keep-alive requests (`!is_websocket && !wants_sse`) first try `UpstreamPool.acquire(port, epoch)`; hits/misses are counted. If a reused socket fails before any response bytes are sent and there is no remaining request body (`retryStalePooledUpstream`), `eggs` discards it, opens a fresh connection to the same Egg port, and re-sends the request head. `release` stores the socket keyed by `(port, epoch)`; `closeForPort` purges sockets on hibernation, fencing, migration, worker death, and teardown; `sweepExpired` closes sockets idle ≥ 10 s (`UPSTREAM_POOL_IDLE_MS`).
-- `sweepStalledConns` enforces read/IO timeouts: `reading_client` uses `KEEP_ALIVE_IDLE_TIMEOUT_MS` (15 s) for reused idle sockets or `HEADER_READ_TIMEOUT_MS` (10 s), forwarding/body/response states use `BODY_IO_TIMEOUT_MS` (30 s); expired sockets are shut down. Tunnels/parked/reconnecting states are excluded. Sockets also shut down when `closing`.
+- `sweepStalledConns` enforces read/IO timeouts: `reading_client` uses `KEEP_ALIVE_IDLE_TIMEOUT_MS` (15 s) for reused idle sockets or `HEADER_READ_TIMEOUT_MS` (10 s idle or total from `header_start_ms`), forwarding/body/response plus `parking_ws_sse`/`waking_ws_sse`/`reconnecting_ws_sse`/`draining_ws_sse_wake` states use `BODY_IO_TIMEOUT_MS` (30 s); expired sockets are shut down. Fully parked and tunneling states are excluded. Sockets also shut down when `closing`.
 
 ### WebSocket Tunneling & WS/SSE Hibernation
 
@@ -173,9 +176,9 @@ reconnecting_ws_sse ──(101 / 200)──▶ draining_ws_sse_wake ──▶ tu
 - With `--ws-hibernate-ms > 0`, the sweep parks:
   - `tunneling` connections idle ≥ threshold, and
   - `reading_upstream` connections where `is_sse` and a response has been sent, idle ≥ threshold.
-- `parkWsSseConn` sets state `parked_ws_sse`, records parked app/id/path, shuts down and closes the upstream socket, releases the Egg reference (`in_flight` drops, enabling idle hibernation), and keeps the client socket open.
-  - **Parked WebSocket**: daemon parses client frames with `ws_sse.parseFrameHeader`. `ping` gets a locally built unmasked `pong` with the same payload (does not wake the Egg); `pong` is ignored; `close` closes the connection; any data frame is enqueued in the bounded `HibernatedConnQueue` (16 KB / 16 frames) and triggers wake. Queue overflow sends a close frame with code `1013` and closes. `ws_sse.zig` also provides frame encode/unmask/close helpers (`computeAcceptKey` is tested but reconnect uses a fixed key).
-  - **Parked SSE**: daemon writes `": keepalive\n\n"` comments every `WS_HIBERNATE_KEEPALIVE_MS` (15 s) and reads client input to notice disconnects; incoming bytes do not wake the Egg.
+- `parkWsSseConn` first enters `parking_ws_sse` (`park_closing_upstream = true`), records parked app/id/path, shuts down/closes the upstream socket, releases the Egg reference (`in_flight` drops, enabling idle hibernation), and keeps the client socket open. `tryFinishParking` waits for the upstream close completion and any active read/write completions to drain before transitioning to `parked_ws_sse`; a data frame arriving during parking sets `park_wake_pending` and wakes after parking finishes.
+  - **Parked WebSocket**: daemon parses client frames with `ws_sse.parseFrameHeader`. `ping` gets a locally built unmasked `pong` with the same payload (does not wake the Egg); `pong` is ignored; `close` closes the connection; any data frame is enqueued in the bounded `HibernatedConnQueue` (16 KB / 16 frames) and triggers wake. Queue overflow sends a close frame with code `1013` and closes. Pong/keepalive/close-frame writes use a dedicated `pong_comp`/`pong_buf` and `pong_in_flight` flag so only one write is in flight per parked connection (no shared `write_buf` corruption). `ws_sse.zig` also provides frame encode/unmask/close helpers (`computeAcceptKey` is tested but reconnect uses a fixed key).
+  - **Parked SSE**: daemon writes `": keepalive\n\n"` comments every `WS_HIBERNATE_KEEPALIVE_MS` (15 s), serialized through the same pong completion path, and reads client input to notice disconnects; incoming bytes do not wake the Egg.
 - `wakeParkedWsSse`: if the Egg is warm it reconnects immediately; if hatching it sets `waking_ws_sse` and waits; if hibernating it sets `egg_idx = NO_EGG` and the sweep retries once reaped (the next sweep hatches it); if cold it runs `evictLruIfFull` + `allocateSlot` + `hatchOrClaimEgg`. Parked SSE connections for the same Egg reconnect via `wakeParkedSseForEgg` whenever the Egg becomes warm.
 - `reconnectParkedUpstream` sends a synthetic request: for WS `GET <parked_path>` with `Upgrade: websocket`, a fixed `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==`, and `X-Egg-Id` (plus `X-Egg-Dir` in pool mode); for SSE `GET <parked_path>` with `Accept: text/event-stream` and `Connection: close`. It requires `HTTP/1.1 101` (WS) or `HTTP/1.1 200` (SSE); WS drains queued wake frames through `draining_ws_sse_wake` into the new upstream before entering `tunneling`; SSE discards the new response head and forwards the new body stream to the client. Failures close the client connection.
 
@@ -199,17 +202,17 @@ stateDiagram-v2
 
 ### Hatch Sequence (`Server.handleEggRoute`, `EggTable.spawnProcess`, `hatchOrClaimEgg`)
 
-1. `allocateSlot` claims a `MAX_EGGS` slot (`hatching`), assigns `port = base_egg_port + slot_idx`, resets fields, records `hatch_started_ms = monotonic now`. Before allocation, `evictLruIfFull` checks `warmOrHatchingCount() >= --max-active-eggs`; if so it finds the least-recently-active `warm` Egg with `in_flight == 0` and calls `hibernateEggSlot` + increments `evictions_total` (one eviction attempt per new hatch). If no slot is free, `503`.
+1. `allocateSlot` claims a `MAX_EGGS` slot (`hatching`), assigns `port = base_egg_port + slot_idx`, resets fields, increments `slot_gen` (skipping 0), records `hatch_started_ms = monotonic now`. Before allocation, `evictLruIfFull` checks `warmOrHatchingCount() >= --max-active-eggs`; if so it finds the least-recently-active `warm` Egg with `in_flight == 0` and calls `hibernateEggSlot` + increments `evictions_total` (one eviction attempt per new hatch). If no slot is free, `503`. Hatch paths run `lease.checkStorageQuota`: existing Egg directories always pass; otherwise the app's `eggs/` directory is iterated counting directories and `StorageQuotaExceeded` maps to `507`.
 2. `hatchOrClaimEgg`:
-   - **Pool mode**: `hatchInPool` prepares the Egg dir (strict canonical path), runs S3 lease/pull if enabled, gets/spawns the deterministic worker (`WorkerPool.getOrSpawnWorker`), sets slot port/pid/internal token from the worker, writes local lease, records remote epoch, and marks warm immediately if the worker is already `ready` (otherwise remains hatching until the worker health probe succeeds).
-   - **Process mode with ready zygote**: `activateFromZygote` prepares dir, runs S3 lease/pull, sends `/__eggs/activate` with internal token, records local lease/remote epoch, increments `zygote_claims_total`, logs `egg_zygote_claim`, and returns spawned (marked warm immediately). Activation failure kills the claimed zygote process and returns error.
+   - **Pool mode**: `hatchInPool` runs `checkStorageQuota`, prepares the Egg dir (strict canonical path), runs S3 lease/pull if enabled, gets/spawns the deterministic worker (`WorkerPool.getOrSpawnWorker`), sets slot port/pid/internal token from the worker, writes local lease, records remote epoch, and marks warm immediately if the worker is already `ready` (otherwise remains hatching until the worker health probe succeeds).
+   - **Process mode with ready zygote**: `activateFromZygote` runs quota check, prepares dir, runs S3 lease/pull, sends `/__eggs/activate` with internal token, records local lease/remote epoch, increments `zygote_claims_total`, logs `egg_zygote_claim`, and returns spawned (marked warm immediately). Activation failure kills the claimed zygote process and returns error.
    - **Direct process spawn**: `spawnProcess`:
-     - `lease.prepareEggDir`: creates `<data_dir>/eggs/<id>` for `default` or `<data_dir>/apps/<app>/eggs/<id>`, computes `<egg_dir>/egg.db`.
-     - If S3 enabled: `acquireRemoteLease` (GET/conditional PUT, peer detection, CAS race handling); if acquired, `pullSnapshot` writes `egg.db.tmp`, renames to `egg.db`, validates magic, removes old WAL sidecars, replays/validates WAL tail from `manifest.json` + segments, and returns base epoch/WAL state; `s3_pulls_total` increments if snapshot found. `.owned_by_peer` returns before spawning.
+     - Runs `checkStorageQuota`, then `lease.prepareEggDir`: creates `<data_dir>/eggs/<id>` for `default` or `<data_dir>/apps/<app>/eggs/<id>`, computes `<egg_dir>/egg.db`.
+     - If S3 enabled: `acquireRemoteLease` (GET/conditional PUT, peer detection, CAS race handling); if acquired, `pullSnapshot` writes `egg.db.tmp`, renames to `egg.db`, validates magic, removes old WAL sidecars, reads `snapshot.json`, replays/validates WAL tail from `manifest.json` + segments (max 128 segments, 32 MB accumulated, epoch checks), and returns base epoch/WAL state; `s3_pulls_total` increments if snapshot found. `.owned_by_peer` returns before spawning.
      - Resolves entry/boot paths, builds permission/cap args, builds child environment, generates a random 16-byte hex `EGG_INTERNAL_TOKEN`, spawns `ff`, stores PID, increments `spawns_total`.
      - Writes local `<egg_dir>/lease.txt` with previous local epoch + 1 (`acquireLease`). With S3 enabled, the reported epoch remains the remote lease epoch; without S3 it is the local epoch.
      - Emits `egg_hatch` JSONL.
-     - Any error is caught by `Server`: log `egg_hatch_error`, `clearSlot`, return `409` if `LeaseConflict`, else `500`.
+     - Any error is caught by `Server`: log `egg_hatch_error`, `clearSlot`, return `409` if `LeaseConflict`, `507` if `StorageQuotaExceeded`, else `500`.
 3. `.owned_by_peer` outcome: clears the slot; if request already carries `X-Eggs-Forwarded: 1` returns `508`, otherwise forwards to the peer owner.
 4. The request connection is parked in `waiting_hatch`; requests for a hatching Egg also join `waiting_hatch`.
 
@@ -221,7 +224,7 @@ While any slot is `hatching`, a dedicated 1 ms `hatch_timer` invokes `pollHatchi
 
 1. **Reap processes/workers**:
    - Pool mode: `workers.pollReady`, then loop `workers.reapExited`; for each dead worker PID, every non-free Egg using that PID closes pooled upstream sockets, fails waiting/active connections (`502 "pool worker exited"`), increments `crashes_total`, and clears the slot.
-   - Process mode: `EggTable.reapExited` loops `waitpid(-1, WNOHANG)` up to `MAX_EGGS` times. For each tracked PID: reads `<egg_dir>/alarm.txt` and upserts into `AlarmTable`; releases local lease (`state=hibernated`, `pid=0`, `released_ms`); if slot state was `hibernating` and clean exit `0`, increments `hibernations_total`, logs `egg_hibernate`, and with S3 pushes `egg.db` (incrementing `s3_pushes_total` for every attempt reaching upload; logs `s3_push_error` on failure) and releases `lease.json` with `If-Match` stored ETag (same epoch, `pid: 0`, `released_ms`, `state: "hibernated"`). Otherwise increments `crashes_total` and logs `egg_crash`. Clears the slot.
+   - Process mode: `EggTable.reapNextExited`/`finishReapedSlot` loop `waitpid(-1, WNOHANG)` up to `MAX_EGGS` times; before finishing, pooled upstream sockets for the port are closed and connections attached to a non-clean exit or an exiting Egg with `in_flight > 0` get `502 {"error":"egg process exited"}`. For each tracked PID: reads `<egg_dir>/alarm.txt` and upserts into `AlarmTable`; releases local lease (`state=hibernated`, `pid=0`, `released_ms`); if slot state was `hibernating` and clean exit `0`, increments `hibernations_total`, logs `egg_hibernate`, and with S3 pushes `egg.db` (incrementing `s3_pushes_total` for every attempt reaching upload; logs `s3_push_error` on failure) and releases `lease.json` with `If-Match` stored ETag (same epoch, `pid: 0`, `released_ms`, `state: "hibernated"`). Otherwise increments `crashes_total` and logs `egg_crash`. Clears the slot.
 2. **Fail crashed waiters**: any `waiting_hatch` connection whose Egg slot is no longer `hatching` gets `502 {"error":"egg crashed during hatch"}`; `waking_ws_sse` connections for non-hatching slots are closed.
 3. **Probe hatching slots**:
    - Pool mode: readiness is the selected worker's state == `.ready`.
@@ -238,8 +241,8 @@ After `pollHatchingEggs`, each 100 ms `onSweepTimer` tick does:
    - S3 lease renew/fence: if S3 enabled, first check `lease_expires_wall_ms`; if wall clock ≥ expiry, fence with reason `ttl_expired`. Otherwise only every `LEASE_RENEW_MS` (20 s), PUT `lease.json` with `If-Match` stored ETag and refreshed `expires_ms = now + 60 s`. `.ok` extends expiry; `.lost_lease` (412/409) fences with reason `cas_conflict`; `.transient_error` is ignored until next interval. `fenceEgg` logs `egg_lease_fenced`, fails/closes connections for that Egg (waiting connections get `503 "egg lease fenced"`), closes pooled upstream sockets, kills the process (`SIGKILL`) or asks the pool worker to hibernate, clears the slot, and increments `lease_fences_total`.
 2. `upstream_pool.sweepExpired(now, UPSTREAM_POOL_IDLE_MS)`.
 3. `sweepZygotes`: reaps exited zygotes, polls ready pipes/health, and maintains up to `--zygote-pool` slots per registered app (`MAX_ZYGOTES = 64` total).
-4. `sweepWsSseHibernation`: parks idle WS/SSE connections, sends parked SSE keepalive comments, and retries `waking_ws_sse` connections waiting for reaped/hibernating Eggs.
-5. `sweepRemoteAlarms`: when S3 enabled and `alarm_scan_interval_ms > 0`, every interval calls `storage.listRemoteAlarmKeys` (`GET /<bucket>?list-type=2&prefix=eggs%2F`), parses up to 32 keys (`eggs/<app>/<id>/alarm.json`, exact two path segments, valid names), skips Eggs already resident or already in `AlarmTable`, and pulls `fire_at_ms` via `pullRemoteAlarm` into the table.
+4. `sweepWsSseHibernation`: parks idle WS/SSE connections into `parking_ws_sse` (draining upstream close), sends serialized parked SSE keepalive comments, and retries `waking_ws_sse` connections waiting for reaped/hibernating Eggs.
+5. `sweepRemoteAlarms`: when S3 enabled and `alarm_scan_interval_ms > 0`, every interval calls `storage.listRemoteAlarmKeys` (`GET /<bucket>?list-type=2&prefix=eggs%2F`), parses up to 32 keys (`eggs/<app>/<id>/alarm.json`, exact two path segments, valid names), skips unknown apps, skips Eggs already resident or already in `AlarmTable`, and pulls `fire_at_ms` via `pullRemoteAlarm` into the table.
 6. `sweepDueAlarms` (see below).
 7. `sweepStalledConns` and finish any `closing` connections whose completions have drained.
 
@@ -254,9 +257,11 @@ After `pollHatchingEggs`, each 100 ms `onSweepTimer` tick does:
 
 Control API alarm set/deletes local `alarm.txt` (if resident) and, when S3 enabled, pushes/deletes `alarm.json`. `ctx.setAlarm` only writes local `alarm.txt`; the warm sweep observes it and hibernation reap preserves it. At `in_ms` is clamped to `MAX_ALARM_DELAY_MS` (365 days), invalid/negative/missing → 0. Delivery is at-most-once.
 
-### LRU Eviction
+### LRU Eviction & Storage Quota
 
 `--max-active-eggs` (`1..128`) bounds warm/hatching Eggs. On hatch/reconnect/due-alarm wake, if `warmOrHatchingCount >= max_active_eggs`, `findLruIdleSlot` picks the warm Egg with `in_flight == 0` and lowest `last_active_ms`; `hibernateEggSlot` starts its hibernation and `evictions_total` increments. Busy Eggs are skipped and hatching slots are not chosen; if no idle slot exists the new slot still allocates provided `MAX_EGGS` capacity remains.
+
+`--max-stored-eggs` (`u32`, default `0` = unlimited) bounds persisted Egg directories per app. `lease.checkStorageQuota` returns early for `0` and for an Egg ID whose directory already exists; otherwise it opens `<data_dir>/eggs` (or `<data_dir>/apps/<app>/eggs`) and iterates directory entries counting directories up to the cap; hitting the cap returns `error.StorageQuotaExceeded`, which `handleEggRoute` maps to `507 {"error":"max stored eggs quota exceeded"}`. Leftover directories count, non-directory entries do not, and the scan is not atomic.
 
 ### Rolling Reload (`POST /_eggs/deploy`)
 
@@ -270,7 +275,7 @@ Control API alarm set/deletes local `alarm.txt` (if resident) and, when S3 enabl
 
 ### Live Migration (`POST .../migrate/<id>`)
 
-`handleMigrate` requires a warm Egg with `in_flight == 0` and records a `MigrationTable` entry (`MAX_MIGRATIONS = 32`). Query `region` (valid name) selects `to_region` echoed in the response; `to` is parsed but not used for outbound transfer. `flushAndReleaseForMigration` closes pooled upstream sockets, requests hibernation, waits up to ~1 s for the process (process mode), and with S3 pushes the snapshot and releases the remote lease. Pool mode routes through `hibernateEggSlot`. The slot is cleared and `hibernations_total` increments; the next request (optionally directed by region hint) can hatch elsewhere from S3 state.
+`handleMigrate` requires a warm Egg with `in_flight == 0` and records a `MigrationTable` entry (`MAX_MIGRATIONS = 32`). Query `region` (valid name) selects `to_region` echoed in the response; `to` is parsed but not used for outbound transfer. `flushAndReleaseForMigration` closes pooled upstream sockets, requests hibernation, waits up to ~1 s for the process (process mode), and with S3 pushes the snapshot (with `snapshot.json` + manifest reset) and releases the remote lease. Pool mode routes through `hibernateEggSlot`. The slot is cleared and `hibernations_total` increments; the next request (optionally directed by region hint) can hatch elsewhere from S3 state.
 
 ---
 
@@ -280,6 +285,7 @@ S3 features activate only when both `cfg.s3_endpoint` and `cfg.s3_bucket` are se
 
 - Lease: `/<bucket>/eggs/<app>/<id>/lease.json`
 - Snapshot: `/<bucket>/eggs/<app>/<id>/egg.db`
+- Snapshot epoch marker: `/<bucket>/eggs/<app>/<id>/snapshot.json` (`{"epoch":N}`)
 - WAL manifest: `/<bucket>/eggs/<app>/<id>/manifest.json`
 - WAL segment: `/<bucket>/eggs/<app>/<id>/wal/<base_epoch>/<seq>.wal`
 - Remote alarm: `/<bucket>/eggs/<app>/<id>/alarm.json`
@@ -292,14 +298,14 @@ S3 features activate only when both `cfg.s3_endpoint` and `cfg.s3_bucket` are se
    - On `412`/`409`: re-`GET`; if a peer owns it now → `.owned_by_peer`; otherwise `LeaseConflict` (409).
 2. **Pre-hatch pull**:
    - `GET egg.db`; `404` → no snapshot; `2xx` → require body length ≥ 100 and `"SQLite format 3\0"` magic, remove local `-wal`/`-shm`, write `<local_db>.tmp`, rename to `egg.db`, return `pulled`. Other statuses → `HttpError`.
-   - Then `pullWalTail`: `GET manifest.json`; parse `{base_epoch, wal_seq, frame_count, page_size}`. If `base_epoch == 0` or `wal_seq == 0`, stop. Otherwise fetch `wal/<base_epoch>/<seq>.wal` for `seq = 1..min(wal_seq, 1024)` in order, writing first segment with truncate and appending later ones. Any missing/failed/invalid segment removes local WAL/SHM and keeps the base snapshot. Finally `validateLocalWal` parses the assembled WAL and requires valid header/frame checksums and `valid_bytes == total`; success returns `base_epoch`, `wal_seq`, `wal_bytes`, otherwise local WAL/SHM are removed.
+   - Read `snapshot.json` (`pullSnapshotEpoch`; `{"epoch":N}`, ignore missing/invalid/errors). Then `pullWalTail(current_lease_epoch, snap_epoch)`: `GET manifest.json`; parse `{base_epoch, wal_seq, frame_count, page_size}`. Stop without WAL if `base_epoch == 0`, if `snap_epoch > 0 && manifest.base_epoch < snap_epoch` (manifest older than installed snapshot), if `current_lease_epoch > 0 && manifest.base_epoch >= current_lease_epoch` (segment epoch not older than lease epoch), or if `wal_seq == 0`. Otherwise fetch `wal/<base_epoch>/<seq>.wal` for `seq = 1..min(wal_seq, MAX_WAL_SEGMENTS = 128)` in order, writing first segment with truncate and appending later ones, rejecting if accumulated bytes exceed `MAX_SNAPSHOT_BYTES`. Any missing/failed/oversized/invalid segment removes local WAL/SHM and keeps the base snapshot. Finally `validateLocalWal` parses the assembled WAL and requires valid header/frame checksums and `valid_bytes == total`; success returns `base_epoch`, `wal_seq`, `wal_bytes`, otherwise local WAL/SHM are removed.
 3. **Local lease**: `acquireLease` writes `<egg_dir>/lease.txt` with local monotonic epoch/pid. With S3 enabled the reported epoch is the remote lease epoch; without S3 it is the local epoch.
 4. **Renewal**: while warm and S3 enabled, `renewRemoteLease` runs at most every `LEASE_RENEW_MS` (20 s) using `PUT` with `If-Match` stored ETag and the same epoch/pid/region/`expires_ms = now + TTL`. `ok` updates expiry; `412`/`409` → `.lost_lease` → `fenceEgg("cas_conflict")`; transport/other errors are transient. If wall clock reaches stored expiry, `fenceEgg("ttl_expired")` (logs `egg_lease_fenced`, metric `eggs_lease_fences_total`, clears slot). Legacy lease JSON without `expires_ms` has no expiry check and remains active until released/overwritten.
 5. **Release**: `releaseRemoteLease` PUTs `{"epoch":same,"node":self,"addr":...,"pid":0,"released_ms":...,"state":"hibernated"}` with `If-Match` when an ETag exists; errors are swallowed.
 
 ### Snapshot Push & WAL Delta Shipping
 
-`pushSnapshot(io, allocator, cfg, app, id, local_db_path, snapshot_epoch)` opens local `egg.db` (returns silently if missing), rejects size > `MAX_SNAPSHOT_BYTES` with `SnapshotTooLarge`, reads into an allocator buffer, and PUTs it. On success, if `snapshot_epoch > 0`, it resets `manifest.json` to `{"base_epoch":snapshot_epoch,"wal_seq":0,"frame_count":0,"page_size":0}` (errors ignored). Called from reap after clean hibernation, pool-mode hibernation, migration flush, and periodic full backups.
+`pushSnapshot(io, allocator, cfg, app, id, local_db_path, snapshot_epoch)` opens local `egg.db` (returns silently if missing), rejects size > `MAX_SNAPSHOT_BYTES` with `SnapshotTooLarge`, reads into an allocator buffer, and PUTs it. On success, if `snapshot_epoch > 0`, it writes `snapshot.json` `{"epoch":snapshot_epoch}` and resets `manifest.json` to `{"base_epoch":snapshot_epoch,"wal_seq":0,"frame_count":0,"page_size":0}` (both marker/manifest errors ignored). Called from reap after clean hibernation, pool-mode hibernation, migration flush, and periodic full backups.
 
 `wal.zig` parses SQLite WAL files (`WAL_HEADER_SIZE = 32`, `WAL_FRAME_HEADER_SIZE = 24`, magic `0x377f0682`/`0x377f0683`, format `3007000`, power-of-two page sizes 512..65536), validates header/frame checksums and salts up to `MAX_WAL_FRAMES = 4096`, extracts bytes from a previous `valid_bytes` offset (starting at 0 when offset < header), and reads/writes/validates local WAL files.
 
@@ -314,19 +320,19 @@ Only `egg.db` is uploaded as a snapshot; SQLite `-wal`/`-shm` files are never up
 
 - Control API `POST .../alarm` also `PUT`s `alarm.json` (`{"app","id","fire_at_ms","region"}`); `DELETE` and warm/pending dispatch delete it. Errors are swallowed.
 - On hatch completion with no pending local alarm, `pullRemoteAlarm` reads `alarm.json` and inserts its `fire_at_ms` into `AlarmTable`.
-- `sweepRemoteAlarms` periodically (default 5000 ms) calls `GET /<bucket>?list-type=2&prefix=eggs%2F` (ListObjectsV2), parses `<Key>` entries ending `/alarm.json` with exactly two middle segments and valid names (up to 32 keys per scan), and pulls alarms for non-resident, unknown Eggs. This lets another node discover a crashed node's pending alarm and hatch the Egg to deliver it.
+- `sweepRemoteAlarms` periodically (default 5000 ms) calls `GET /<bucket>?list-type=2&prefix=eggs%2F` (ListObjectsV2), parses `<Key>` entries ending `/alarm.json` with exactly two middle segments and valid names (up to 32 keys per scan), skips apps not registered locally, and pulls alarms for non-resident, unknown Eggs. This lets another node discover a crashed node's pending alarm and hatch the Egg to deliver it.
 
 ### Signing, TLS & Peer Forwarding
 
-All requests send `Host`, `x-amz-date`, `x-amz-content-sha256` (SHA-256 hex of body). When **both** access key and secret key are set, `signSigV4` adds `Authorization: AWS4-HMAC-SHA256 ...` with `SignedHeaders=host;x-amz-content-sha256;x-amz-date`. Conditional headers `If-Match`/`If-None-Match` are sent but not included in the signed header list. TLS uses Zig `std.crypto.tls.Client`; CA bundle rescan + explicit hostname verification unless `--s3-insecure-tls`, which uses `.no_verification`. Response buffering is capped at `MAX_SNAPSHOT_BYTES + 8192`.
+All requests send `Host`, `x-amz-date`, `x-amz-content-sha256` (SHA-256 hex of body). When **both** access key and secret key are set, `signSigV4` adds `Authorization: AWS4-HMAC-SHA256 ...` with `SignedHeaders=host;x-amz-content-sha256;x-amz-date`. Conditional headers `If-Match`/`If-None-Match` are validated (`isValidEtag`: 1..128 printable non-space ASCII) and sent but not included in the signed header list; response ETags are accepted only if valid. Connections use non-blocking `connect` with a `S3_IO_TIMEOUT_SEC` (10 s) poll timeout plus `SO_RCVTIMEO`/`SO_SNDTIMEO` (10 s). TLS uses Zig `std.crypto.tls.Client`; CA bundle rescan + explicit hostname verification unless `--s3-insecure-tls`, which uses `.no_verification`. Response buffering is capped at `MAX_SNAPSHOT_BYTES + 8192`.
 
-Peer forwarding (`Server.startPeerForward`) connects to the peer's advertised `host:port`, rewrites the request target back to the original `req.target`, adds `X-Eggs-Forwarded: 1`, strips `X-Eggs-Internal-Token`, and streams through the same connection state machine. `peer_forwards_total` increments after resolve + socket init, and `peer_forward` is logged. Cold-route region hints can select a peer via active lease owner lookup or `--region-peer` mapping.
+Peer forwarding (`Server.startPeerForward`) first validates the target `host:port`: `Config.isPeerAllowed` requires an exact match against `--allow-peer` entries (or implicit `--region-peer` targets) when any `--allow-peer` is configured; lease `addr` parsing (`parseHostPort`) validates host characters (no controls/spaces/non-ASCII/`/`/`@`/`?`/`#`/`\`). After `IpAddress.resolve`, `storage.isForbiddenPeerIp` blocks IPv4 `0.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/3`, IPv6 `::`, `fe80::/10`, `ff00::/8`, and IPv4-mapped equivalents; errors return `502 peer not allowed` / `peer address forbidden`. It then connects, rewrites the request target back to the original `req.target`, adds `X-Eggs-Forwarded: 1`, strips `X-Eggs-Internal-Token`, and streams through the same connection state machine. `peer_forwards_total` increments after resolve + socket init, and `peer_forward` is logged. Cold-route region hints can select a peer via active lease owner lookup (only if allowed, otherwise falling back to the configured region peer) or `--region-peer` mapping.
 
 ---
 
 ## 7. Internal Runtime Protocol (`runtime/egg_boot.js`, `runtime/egg_pool_worker.js`)
 
-Both scripts live in `runtime/` as source, are embedded into the `eggs` binary at build time (`@embedFile` in `src/lifecycle/runtime_assets.zig`), and are materialized into `<data_dir>/.runtime/` at startup when their CLI override is not set. Both authenticate internal requests with `X-Eggs-Internal-Token` (random per-process token generated by daemon; clients cannot spoof because the daemon strips that header and rejects `/__eggs/*` targets on Egg routes).
+Both scripts live in `runtime/` as source, are embedded into the `eggs` binary at build time (`@embedFile` in `src/lifecycle/runtime_assets.zig`), and are materialized into `<data_dir>/.runtime/` at startup when their CLI override is not set. Both authenticate internal requests with `X-Eggs-Internal-Token` (random per-process 32-hex-char token generated by daemon; compared with a constant-time length+XOR check; clients cannot spoof because the daemon strips that header and rejects normalized `/__eggs/*` targets on Egg routes).
 
 ### Process Bootstrapper (`runtime/egg_boot.js`)
 
@@ -360,21 +366,21 @@ The worker imports the app module once, keeps contexts in an LRU `Map` capped at
 eggs/
 ├── ARCHITECTURE.md           # This document
 ├── LICENSE                   # Mozilla Public License 2.0 (MPL-2.0)
-├── Makefile                  # build, install, fmt, test, ci, fuzz, cov, doctor
-├── README.md                 # Overview, benchmarks & quickstart
-├── build.zig                 # Zig 0.17.1 build (eggs, fuzz, tests, -Dio_uring, -Dstrip)
+├── Makefile                  # build, build-standalone(-local), install(-standalone), fmt, test, ci, fuzz, cov, bench, doctor
+├── README.md                 # Overview & quickstart
+├── build.zig                 # Zig 0.17.1 build (eggs, fuzz, tests, -Dio_uring, -Dstrip, -Dembed-ff)
 ├── build.zig.zon             # Package manifest (fetches libxev via git URL)
+├── install.sh                # Standalone installer with SHA-256 verification
+├── seccomp-iouring.json      # Docker seccomp profile enabling io_uring + Landlock/seccomp-bpf
 ├── assets/
 │   ├── eggs-logo.png
 │   ├── eggs-mascot.jpg
 │   └── eggs-mascot.png
-├── bench/
-│   └── vs-workerd/           # Reproducible SQLite actor benchmark vs Cloudflare workerd
 ├── docs/                     # Diátaxis-organized documentation
-│   ├── index.md              # Documentation home (links by user intent)
+│   ├── index.md              # Documentation home (links by user intent + feature map)
 │   ├── README.md             # Doc types, front matter, and templates
 │   ├── tutorials/            # Learning-oriented: getting-started, first AI agent
-│   ├── how-to/               # Task-oriented: write, alarms, permissions, deploy, S3, observe, troubleshoot
+│   ├── how-to/               # Task-oriented: write, alarms, permissions, deploy, S3, observe, build/test/bench, troubleshoot
 │   ├── reference/            # Lookup-oriented: API/CLI, runtime API, bootstrapper, observability, limits
 │   └── explanation/          # Understanding-oriented: model, S3 leases, alarms, AI agent architecture
 ├── examples/
@@ -387,8 +393,10 @@ eggs/
 ├── runtime/
 │   ├── egg_boot.js           # Process-mode/zygote bootstrapper source (embedded; materialized to <data_dir>/.runtime/)
 │   └── egg_pool_worker.js    # Pool-mode multiplexed worker source (embedded; materialized to <data_dir>/.runtime/)
+├── scripts/
+│   └── fetch-ff.sh           # Fetches SHA-256-verified latest ff >= 0.6.0 release for standalone builds
 ├── src/
-│   ├── main.zig              # Daemon entrypoint, signal handlers, `eggs deploy` + `eggs version` CLI
+│   ├── main.zig              # Daemon entrypoint, signal handlers, `eggs deploy`, `eggs upgrade`, `eggs version` CLI
 │   ├── unit_tests.zig        # Unit test root importing source files
 │   ├── fuzz_tests.zig        # Deterministic seed-driven fuzzer runner (11 targets + smoke/canary)
 │   ├── safety_tests.zig      # Zero-alloc hot-path/conservation/boundary safety tests
@@ -403,6 +411,7 @@ eggs/
 │   │   ├── pool.zig          # StaticSlotPool(N)
 │   │   ├── pool_fuzz.zig     # Slot pool fuzzer
 │   │   ├── ui.zig            # Banner, pretty logs, usage text, arg/deploy formatting
+│   │   ├── upgrade.zig       # Self-upgrade semver, SHA-256, Ed25519 manifest check, atomic swap
 │   │   └── xev.zig           # libxev backend selection shim
 │   ├── net/
 │   │   ├── http.zig          # HTTP parser, router, response head parser, WebSocket/SSE detector, forwarding/rewrite, injectConnectionClose
@@ -418,7 +427,7 @@ eggs/
 │   │   ├── egg_table_fuzz.zig # EggTable lifecycle fuzzer
 │   │   ├── alarm.zig         # SoA AlarmTable + alarm.txt read/write/delete
 │   │   ├── alarm_fuzz.zig    # AlarmTable fuzzer
-│   │   ├── runtime_assets.zig # Embedded bootstrapper assets, ff auto-detection and version validation
+│   │   ├── runtime_assets.zig # Embedded bootstrapper/optional ff assets, ff auto-detection and version validation
 │   │   ├── zygote.zig        # Standby zygote pool (FF_READY_FD/health, activation)
 │   │   ├── zygote_fuzz.zig   # Zygote pool fuzzer
 │   │   ├── worker_pool.zig   # Pool-mode worker map/spawn/ready/reap
@@ -435,8 +444,9 @@ eggs/
     ├── pool_mode.test.sh     # Pool isolation mode integration
     ├── run.sh                # Integration test runner (all test/*.test.sh)
     ├── s3_wal_lease.test.sh  # S3 WAL shipping, manifest reset, lease fencing
+    ├── security.test.sh      # Keep-alive/smuggling guards, strict request validation, internal-path blocking, 403 auth, 507 quota
     ├── ws_hibernate.test.sh  # WS/SSE hibernation/wake integration
     └── zygote_lru.test.sh    # Zygote claims + LRU eviction integration
 ```
 
-Unit tests are embedded in source files and imported by `src/unit_tests.zig` (`core/counting_allocator.zig`, `core/pool.zig`, `core/config.zig`, `core/ui.zig`, `net/http.zig`, `net/upstream_pool.zig`, `net/ws_sse.zig`, `net/migration.zig`, `storage/lease.zig`, `storage/s3.zig`, `storage/wal.zig`, `lifecycle/alarm.zig`, `lifecycle/egg_table.zig`, `lifecycle/runtime_assets.zig`, `lifecycle/zygote.zig`, `lifecycle/worker_pool.zig`, and `safety_tests.zig`).
+Unit tests are embedded in source files and imported by `src/unit_tests.zig` (`core/counting_allocator.zig`, `core/pool.zig`, `core/config.zig`, `core/ui.zig`, `core/upgrade.zig`, `net/http.zig`, `net/upstream_pool.zig`, `net/ws_sse.zig`, `net/migration.zig`, `storage/lease.zig`, `storage/s3.zig`, `storage/wal.zig`, `lifecycle/alarm.zig`, `lifecycle/egg_table.zig`, `lifecycle/runtime_assets.zig`, `lifecycle/zygote.zig`, `lifecycle/worker_pool.zig`, and `safety_tests.zig`).

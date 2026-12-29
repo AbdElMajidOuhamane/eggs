@@ -4,13 +4,12 @@
 <br />
 <img src="assets/eggs-logo.png" alt="EGGS" width="220" />
 
-<p><strong>Self-hosted Durable Objects in a &lt; 1 MB Zig binary — built for stateful apps &amp; AI agents on <a href="https://www.fairyfly.dev/">Fairyfly (<code>ff</code>)</a>.</strong></p>
+<p><strong>Self-hosted stateful actors in a single Zig binary — built for stateful apps &amp; AI agents on <a href="https://www.fairyfly.dev/">Fairyfly (<code>ff</code>)</a>.</strong></p>
 
 <p>
   <a href="docs/index.md">Documentation</a> ·
   <a href="docs/tutorials/getting-started.md">Quickstart</a> ·
   <a href="docs/tutorials/build-your-first-ai-agent.md">AI Agents</a> ·
-  <a href="bench/vs-workerd/README.md">Benchmarks</a> ·
   <a href="ARCHITECTURE.md">Architecture</a> ·
   <a href="LICENSE">License</a>
 </p>
@@ -31,37 +30,33 @@
 
 ---
 
-## Benchmarks: `eggs` vs. Cloudflare `workerd`
-
-Measured solo inside Linux Docker (`debian:bookworm-slim`, `aarch64`, `Seccomp: 2` via [seccomp-iouring.json](bench/vs-workerd/seccomp-iouring.json), `eggs` with `io_uring` + `--simple-sandbox`, `ff 0.5.0`, `workerd 2026-12-17`, `duration=5.0s`, `concurrency=8`, `cold_n=20`, `actors=8`) on identical SQLite-backed counters:
-
-| Metric | `eggs` (`io_uring` + `--simple-sandbox`) | `workerd` |
-| --- | --- | --- |
-| **Binary size (MB)** | **6.52** (`0.9` eggs + `5.6` ff) | 147.75 |
-| **Idle RSS (MiB)** | **10.7** | 64.5 |
-| **Cold start p50 / p95 / p99 / p100 (ms)** | 4.90 / 7.58 / 8.70 / **8.98** | **2.28 / 3.99 / 8.64** / 9.80 |
-| **1-actor req/s** | **3,884** | 3,522 |
-| **1-actor p50 / p95 / p99 / p100 (ms)** | **1.67** / 3.71 / **5.05 / 11.32** | 2.10 / **3.18** / 5.54 / 15.83 |
-| **1-actor RSS (MiB)** | **19.9** | 174.3 |
-| **8-actor req/s** | **3,897** | 2,441 |
-| **8-actor p50 / p95 / p99 / p100 (ms)** | **1.66 / 3.61 / 4.74** / 22.77 | 3.19 / 3.95 / 7.02 / **15.75** |
-| **8-actor RSS (MiB)** | **82.9** | 158.3 |
-
-See [bench/vs-workerd](bench/vs-workerd/README.md) to reproduce locally or in Docker.
-
----
-
 ## Quickstart
 
-### Prerequisites
+### Install (prebuilt standalone binary)
+
+One command installs the standalone `eggs` binary (with Fairyfly `ff` embedded) to `~/.local/bin/eggs`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/eggs/main/install.sh | sh
+```
+
+Update anytime with:
+
+```sh
+eggs upgrade
+```
+
+### Prerequisites (building from source)
 
 - **Zig 0.17.1**
-- **Fairyfly (`ff` 0.6.0+)** — auto-detected on `PATH`, next to the `eggs` binary, or in `~/.local/bin/ff`; override with `--ff-bin /path/to/ff`
+- **Fairyfly (`ff` 0.6.0+)** — required for slim builds; auto-detected on `PATH`, next to the `eggs` binary, or in `~/.local/bin/ff` (before any embedded `ff` fallback on standalone builds); override with `--ff-bin /path/to/ff`
 
 ### Build & Test
 
 ```sh
 zig build -Doptimize=ReleaseFast   # stripped < 1 MB binary -> zig-out/bin/eggs
+make build-standalone              # fetch latest ff & embed into a single standalone binary
+make build-standalone-local        # embed local ff (-Dembed-ff=auto)
 zig build test                     # unit tests
 make ci                            # fmt + ReleaseFast + unit + integration + fuzzers
 make cov                           # kcov DWARF coverage report
@@ -113,7 +108,7 @@ curl -s http://127.0.0.1:8787/eggs/alpha/count         # {"id":"alpha","count":2
 Run with the included default-deny seccomp profile so `io_uring`, Landlock, and seccomp-bpf all work together (`Seccomp: 2`):
 
 ```sh
-docker run --rm --security-opt seccomp=bench/vs-workerd/seccomp-iouring.json ...
+docker run --rm --security-opt seccomp=seccomp-iouring.json ...
 ```
 
 ---
@@ -137,24 +132,25 @@ Docs follow the [Diátaxis framework](https://diataxis.fr/) and are grouped by w
 ### How-to Guides — "I need to do something"
 | Guide | Description |
 |---|---|
-| [Write an Egg](docs/how-to/write-an-egg.md) | Module contract, SQLite, WebSockets, and `onHibernate` in practice |
+| [Write an Egg](docs/how-to/write-an-egg.md) | Module contract, SQLite, WebSockets/SSE, streaming, alarms, and `onHibernate` in practice |
 | [Schedule and Handle Alarms](docs/how-to/schedule-alarms.md) | Durable alarms from JS and the control API |
-| [Configure Permissions and Sandboxing](docs/how-to/configure-permissions.md) | `--allow-net`, secrets isolation, resource caps, Linux sandboxing, zygote/pool scopes |
+| [Configure Permissions and Sandboxing](docs/how-to/configure-permissions.md) | `--allow-net`, secrets isolation, resource caps, Linux sandboxing, zygote/pool scopes, control auth, `--max-stored-eggs`, `--allow-peer`, HTTP hardening |
 | [Build Multi-Agent Apps](docs/how-to/build-multi-agent-apps.md) | Specialist agent apps, coordination, `--allow-net`, and production notes |
 | [Deploy Behind a Reverse Proxy](docs/how-to/deploy-behind-a-proxy.md) | Caddy/Nginx TLS termination for HTTP, WebSockets, and SSE |
 | [Deploy New Code](docs/how-to/deploy-new-code.md) | Rolling reloads with `eggs deploy` |
-| [Sync State with S3](docs/how-to/sync-state-with-s3.md) | S3/R2 snapshots, WAL backups, remote alarms, leases, region affinity |
+| [Sync State with S3](docs/how-to/sync-state-with-s3.md) | S3/R2 snapshots (`snapshot.json`), WAL backups, remote alarms, leases, region affinity, peer allowlisting |
 | [Observe and Monitor](docs/how-to/observe-and-monitor.md) | Pretty TTY & JSONL logs, Prometheus metrics, stats JSON |
-| [Troubleshooting](docs/how-to/troubleshoot.md) | Failure modes, lease fencing, alarm caveats, deploy/S3 issues |
+| [Build, Test, and Benchmark](docs/how-to/build-test-and-benchmark.md) | Build options, Makefile targets, unit/integration/security tests, fuzzers, kcov coverage, example verification, benchmarks |
+| [Troubleshooting](docs/how-to/troubleshoot.md) | Failure modes, request validation, auth, quotas, peer forwarding, lease fencing, alarm caveats, deploy/S3 issues |
 
 ### Reference — "I need specifics"
 | Guide | Description |
 |---|---|
-| [API & CLI Reference](docs/reference/api-and-cli.md) | Routing, `/_eggs/*` endpoints, status codes, and all CLI flags |
+| [API & CLI Reference](docs/reference/api-and-cli.md) | Routing, request validation, keep-alive rules, `/_eggs/*` endpoints, status codes, and all CLI flags |
 | [Egg Runtime API](docs/reference/egg-runtime-api.md) | Module contract, `req`/`ctx`, SQLite, WebSocket/SSE, zygote/pool notes |
-| [Bootstrapper Endpoints](docs/reference/bootstrapper-endpoints.md) | Internal `/__eggs/*` routes, token auth, activation, hibernation sequence |
+| [Bootstrapper Endpoints](docs/reference/bootstrapper-endpoints.md) | Internal `/__eggs/*` routes, constant-time token auth, activation, hibernation sequence |
 | [Observability Reference](docs/reference/observability.md) | Log event fields, Prometheus metrics, stats JSON, live Egg list |
-| [Limits and Defaults](docs/reference/limits-and-defaults.md) | On-disk/S3 layout, capacity constants, buffers, timeouts, lease TTL |
+| [Limits and Defaults](docs/reference/limits-and-defaults.md) | On-disk/S3 layout (`snapshot.json`, WAL), capacity constants, buffers, timeouts, lease TTL |
 
 ### Explanation — "I want to understand why"
 | Guide | Description |
@@ -170,7 +166,6 @@ Docs follow the [Diátaxis framework](https://diataxis.fr/) and are grouped by w
 |---|---|
 | [Writing Documentation](docs/README.md) | How the docs follow Diátaxis and templates for new pages |
 | [Examples](examples/README.md) | All 25 runnable examples and how to verify them |
-| [Benchmarks (`eggs` vs `workerd`)](bench/vs-workerd/README.md) | Reproducible SQLite actor benchmark suite |
 
 ---
 

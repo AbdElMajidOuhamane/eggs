@@ -13,7 +13,7 @@ This guide shows how to write an Egg module that handles HTTP requests, persists
 
 ## 1. Export `fetch(req, ctx)`
 
-An Egg is a Fairyfly ESM module (`.js` or `.ts`, as supported by your `ff` binary) loaded by the embedded `runtime/egg_boot.js` bootstrapper (materialized to `<data_dir>/.runtime/`) inside an isolated `ff` process.
+An Egg is a Fairyfly ESM module (`.js` or `.ts`, as supported by your `ff` binary) loaded by the embedded `runtime/egg_boot.js` bootstrapper (materialized to `<data_dir>/.runtime/`) inside an isolated `ff` process. `eggs` forwards each request with its path+query in `req.url` and the request body in `req.body`; `req.text()` and `req.json()` are helper methods on top of that body.
 
 ```js
 export default {
@@ -86,6 +86,8 @@ For non-SQLite files, `ctx.dir` exposes the Egg's private directory (`<egg_dir>`
 
 For online snapshots, `ctx.backup()` runs `PRAGMA wal_checkpoint(PASSIVE)` and returns `true` (or `false` if no database is open), and `ctx.serialize()` checkpoints and returns the bytes of `<egg_dir>/egg.db` (or `null` if unavailable).
 
+`ctx.db` uses Fairyfly's synchronous API: `execNoArgs(sql)`, `exec(sql, params)`, `row(sql, params?)` (first row or null/undefined), and `rows(sql, params?)` (array of rows). Do not use parameters with `execNoArgs`.
+
 > **Do not call `ctx.db.close()`** inside `fetch`, `onAlarm`, or WebSocket handlers. The bootstrapper owns the database lifetime and closes it during hibernation or pool context eviction.
 
 ## 3. Handle WebSockets
@@ -120,9 +122,59 @@ export default {
 
 An open WebSocket (or SSE stream) counts as `in_flight`, so a warm Egg with active connections will not idle-hibernate or complete a rolling deploy reload until those connections close. With `--ws-hibernate-ms > 0`, the daemon instead parks idle WebSocket/SSE connections, answers WebSocket pings locally, sends SSE keepalive comments, releases the Egg's `in_flight` reference so it can hibernate, and wakes/reconnects when a data frame arrives (see [API & CLI Reference](../reference/api-and-cli.md#cli-flags-eggs)).
 
-**Success check:** connect with `ff` using the snippet in [Getting Started](../tutorials/getting-started.md#3-run-multi-app-mode-http-websockets-alarms) and see messages delivered to peers.
+**Success check:** connect with `ff` using the snippet in [Getting Started](../tutorials/getting-started.md#3-run-multi-app-mode-http--websockets--alarms) and see messages delivered to peers.
 
-## 4. Handle Hibernation with `onHibernate`
+## 4. Stream Responses and Server-Sent Events
+
+Return a standard `Response` whose body is a `ReadableStream` to stream chunks. For SSE, set `Content-Type: text/event-stream` and produce SSE frames (`id:`, `event:`, `data:` followed by a blank line):
+
+```js
+export default {
+  async fetch(req) {
+    if (new URL(req.url, "http://egg.local").pathname === "/events") {
+      let n = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (n >= 5) return controller.close();
+          controller.enqueue(`data: tick ${++n}\n\n`);
+        },
+      });
+      return new Response(stream, {
+        headers: {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+        },
+      });
+    }
+    return Response.json({ ok: true });
+  },
+};
+```
+
+`eggs` streams responses of any size through fixed 64 KB buffers; SSE responses are detected from `Content-Type` and are never placed in the upstream keep-alive pool. See `examples/sse` for live publish/subscribe with `Last-Event-ID` replay, and `examples/body` for `ReadableStream`/`Blob` request handling.
+
+## 5. Handle Alarms with `onAlarm`
+
+Schedule a wake-up with `ctx.setAlarm(delayMs)` and handle it in `onAlarm(ctx)`:
+
+```js
+export default {
+  async fetch(req, ctx) {
+    if (req.method === "POST" && req.url === "/remind") {
+      return Response.json({ fireAt: ctx.setAlarm(10_000) });
+    }
+    return new Response("ok");
+  },
+  async onAlarm(ctx) {
+    ctx.db.execNoArgs("CREATE TABLE IF NOT EXISTS events (kind TEXT, ts INTEGER)");
+    ctx.db.exec("INSERT INTO events (kind, ts) VALUES (?, ?)", ["alarm", Date.now()]);
+  },
+};
+```
+
+Alarms survive hibernation because `ctx.setAlarm` writes `<egg_dir>/alarm.txt`; the daemon's 100 ms sweep fires it and wakes a cold Egg. See [Schedule and Handle Alarms](schedule-alarms.md).
+
+## 6. Handle Hibernation with `onHibernate`
 
 Optionally export `onHibernate(ctx)` to run cleanup right before checkpoint and exit:
 
@@ -144,5 +196,6 @@ On hibernation the bootstrapper calls `onHibernate`, runs `PRAGMA wal_checkpoint
 
 - [Egg Runtime API](../reference/egg-runtime-api.md) — `req`, `ctx`, module contract, and database details.
 - [Schedule Alarms](schedule-alarms.md) — durable wake-ups from JS and the control API.
-- [Configure Permissions and Sandboxing](configure-permissions.md) — network access and kernel guardrails.
+- [Configure Permissions and Sandboxing](configure-permissions.md) — network access, control routes, quotas, peer allowlisting, and kernel guardrails.
 - [How `eggs` Works](../explanation/how-eggs-works.md) — isolation and lifecycle model.
+- [Examples](../../examples/README.md) — runnable HTTP, SQLite, WebSocket, SSE, alarm, and AI-agent Eggs.

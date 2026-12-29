@@ -32,7 +32,7 @@ eggs \
   --advertise-addr 10.0.0.11:8787
 ```
 
-**Success check:** hatching an Egg acquires `/<bucket>/eggs/<app>/<id>/lease.json` (with `region` and `expires_ms`) and, on hibernation, uploads `/<bucket>/eggs/<app>/<id>/egg.db` and resets `manifest.json`.
+**Success check:** hatching an Egg acquires `/<bucket>/eggs/<app>/<id>/lease.json` (with `region` and `expires_ms`) and, on hibernation, uploads `/<bucket>/eggs/<app>/<id>/egg.db`, writes `snapshot.json`, and resets `manifest.json`.
 
 ## 2. Enable Periodic Backups (WAL shipping + snapshots)
 
@@ -48,7 +48,7 @@ Each backup first tries to ship an incremental SQLite WAL delta:
 2. Uploads `/<bucket>/eggs/<app>/<id>/wal/<base_epoch>/<seq>.wal` with `If-None-Match: *`.
 3. Updates `/<bucket>/eggs/<app>/<id>/manifest.json` (`base_epoch`, `wal_seq`, `frame_count`, `page_size`).
 
-If no base snapshot epoch is known yet or WAL shipping fails, `eggs` falls back to sending `POST /__eggs/checkpoint` (PASSIVE WAL checkpoint) and uploading a full `egg.db` snapshot, which resets the manifest to `wal_seq: 0`. Cold hatches pull `egg.db` and then replay/validate any WAL segments referenced by the manifest.
+If no base snapshot epoch is known yet or WAL shipping fails, `eggs` falls back to sending `POST /__eggs/checkpoint` (PASSIVE WAL checkpoint) and uploading a full `egg.db` snapshot, which writes `snapshot.json` (`{"epoch":N}`) and resets the manifest to `wal_seq: 0`. Cold hatches pull `egg.db` and `snapshot.json`, then replay/validate any WAL segments referenced by the manifest (skipping the WAL tail if the manifest epoch is older than the snapshot or not older than the current lease epoch, fetching at most `MAX_WAL_SEGMENTS = 128` segments, and capping accumulated segment bytes at 32 MB).
 
 On the full-snapshot path, because only `egg.db` is uploaded and `PASSIVE` does not guarantee the WAL is fully merged, periodic full backups are best-effort; normal hibernation performs the full `TRUNCATE` checkpoint, and WAL deltas avoid that wait when available.
 
@@ -60,7 +60,18 @@ Set `--node-id` and `--advertise-addr` on every node (or let S3 mode generate a 
 - **Forwarding:** requests hitting a node that does not own the active lease are transparently forwarded to the peer at the advertised address. See [S3 Leases and Snapshots](../explanation/s3-leases-and-snapshots.md#cross-node-forwarding--region-affinity) for forwarding and loop protection.
 - **Region affinity:** configure `--region <name>` on each node and repeat `--region-peer <region>=<host:port>` (max 16). Cold requests carrying `X-Egg-Region: <region>` (or `region=<region>` in the query) are forwarded to that region's peer (or the Egg's active lease owner).
 - **Live migration:** `POST /_eggs/migrate/<id>?region=<target-region>` (or `/apps/<app>/migrate/<id>`) flushes the warm idle Egg, pushes its snapshot, and releases its lease so a node in the target region can hatch it on the next request. `to=<addr>` is parsed but currently not used for outbound transfer; shared S3 state is what moves the Egg.
-- **Remote alarms:** control-API alarm set/delete also write/remove `alarm.json`; `--alarm-scan-ms` (default 5000, `0` disables) runs a `ListObjectsV2` scan (`prefix=eggs/`) so another node can discover and fire a crashed node's pending alarm. `region` is stored in the alarm object.
+- **Remote alarms:** control-API alarm set/delete also write/remove `alarm.json`; `--alarm-scan-ms` (default 5000, `0` disables) runs a `ListObjectsV2` scan (`prefix=eggs/`) so another node can discover and fire a crashed node's pending alarm. `region` is stored in the alarm object. Remote alarms for apps not registered on the scanning node are skipped.
+- **Restrict peer forwarding:** configure repeatable `--allow-peer <host:port>` flags (max 16) to allowlist peer forward destinations. When any `--allow-peer` entry is present, S3 lease owners and region-affinity forwards must match an allowlisted host/port or a `--region-peer` target; region peers are implicitly allowed. Even with an allowlist, forbidden peer IP ranges (`0.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/3`, `::`, `fe80::/10`, `ff00::/8`, and IPv4-mapped equivalents) are rejected with `502 {"error":"peer address forbidden"}`, while non-allowlisted destinations return `502 {"error":"peer not allowed"}`. Lease `addr` values must also parse as a valid `host:port` (no spaces/control chars, `/`, `@`, `?`, `#`, or `\`).
+
+```sh
+eggs \
+  --s3-endpoint ... --s3-bucket eggs-state \
+  --region us-east \
+  --region-peer eu-west=10.0.0.12:8787 \
+  --allow-peer 10.0.0.13:8787
+```
+
+In this example `eu-west` (`10.0.0.12:8787`) is implicitly allowed as a region peer, while `10.0.0.13:8787` is an additional allowed S3 lease-owner address.
 
 ## 4. Monitor Sync
 
@@ -70,16 +81,19 @@ Watch the S3, lease, and forwarding counters in [Prometheus metrics](../referenc
 |---|---|
 | Remote lease | `/<bucket>/eggs/<app>/<id>/lease.json` |
 | SQLite snapshot | `/<bucket>/eggs/<app>/<id>/egg.db` |
+| Snapshot epoch marker | `/<bucket>/eggs/<app>/<id>/snapshot.json` |
 | WAL manifest | `/<bucket>/eggs/<app>/<id>/manifest.json` |
 | WAL segment | `/<bucket>/eggs/<app>/<id>/wal/<base_epoch>/<seq>.wal` |
 | Remote alarm | `/<bucket>/eggs/<app>/<id>/alarm.json` |
 
 ## Caveats
 
-- Local `ctx.setAlarm` writes `alarm.txt` only; S3 `alarm.json` replication is driven by the control API, and remote discovery scans are bounded (32 keys per scan). See [Alarm Lifecycle](../explanation/alarm-lifecycle.md#persistence-s3-replication-and-cancellation).
-- Files over 32 MB fail snapshot upload with `SnapshotTooLarge`; post-hibernate push failures are logged as `s3_push_error` and not retried. `egg.db-wal`/`-shm` are never uploaded directly; only extracted WAL segments + manifest are.
+- Local `ctx.setAlarm` writes `alarm.txt` only; S3 `alarm.json` replication is driven by the control API, and remote discovery scans are bounded (32 keys per scan) and skip unknown apps. See [Alarm Lifecycle](../explanation/alarm-lifecycle.md#persistence-s3-replication-and-cancellation).
+- Files over 32 MB fail snapshot upload with `SnapshotTooLarge`; post-hibernate push failures are logged as `s3_push_error` and not retried. `egg.db-wal`/`-shm` are never uploaded directly; only extracted WAL segments + manifest are. Snapshot pulls cap accumulated WAL bytes at 32 MB and segment replay at `MAX_WAL_SEGMENTS = 128`.
+- S3 conditional headers are validated: ETags longer than 128 bytes or containing non-printable/space characters are rejected/ignored. S3 connects use a 10 s connect timeout plus 10 s send/receive timeouts.
 - A lease with an expired `expires_ms` is ignored and can be taken over; legacy `lease.json` objects that omit `expires_ms` have no TTL and can still block hatching until manually updated/deleted. See [Troubleshooting](troubleshoot.md#s3-r2-and-minio-issues).
 - If a remote lease was acquired during hatch and snapshot pull/spawn then fails, the error path returns `500` without releasing the lease; new leases expire after `LEASE_TTL_MS` (60 s), but operators should be aware of the temporary stale window.
+- Peer forwarding from lease owners or region peers is subject to `--allow-peer` and always rejects forbidden IP ranges. See [Configure Permissions and Sandboxing](configure-permissions.md#9-restrict-peer-forwarding).
 
 ## Related
 
