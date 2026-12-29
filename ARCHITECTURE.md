@@ -81,7 +81,7 @@ Path resolution: the entry path and any explicit `--boot-js`/`--pool-boot-js` ov
 - Worker argv uses `--allow-read=<app_eggs_abs>,<entry_dir>,<boot_dir>`, `--allow-write=<app_eggs_abs>`, `--allow-net=127.0.0.1:<worker_port>[,<extra>]`, `--allow-env=EGG_PORT,EGG_ENTRY,EGG_DIR,EGG_INTERNAL_TOKEN,FF_WATCH_PARENT`, common caps/sandbox flags, and `<pool_boot_js>`; env adds `PATH` if set.
 - Eggs keep their own EggTable slot, local lease, S3 lease/snapshot, alarms, `in_flight`, and eviction behavior. Forwarded requests add `X-Egg-Dir: <abs_egg_dir>` alongside `X-Egg-Id`.
 - The worker imports the app module once and keeps a `Map` of up to `MAX_CONTEXTS = 64` Egg contexts in LRU order. Contexts own a `Database` and `ctx`; evicting the oldest closes its DB with `PRAGMA wal_checkpoint(TRUNCATE)` (without calling `onHibernate`). Module-level state is shared between Eggs in the same worker, and WebSocket handler wiring is not configured by the pool worker.
-- Hibernation in pool mode is synchronous: `hibernateEggSlot` sends `/__eggs/hibernate?id=<id>` with `X-Egg-Dir`, releases the local lease, pushes snapshot/releases S3, increments `hibernations_total`, and clears the slot; the worker process stays alive for other Eggs. Worker death is reaped and fails affected connections with `502 "pool worker exited"`, increments crashes, and clears slots.
+- Hibernation in pool mode: `hibernateEggSlot` sends `/__eggs/hibernate?id=<id>` with `X-Egg-Dir` and releases the local lease. When S3 is enabled with `S3WorkerPool` active, it transitions the slot to `hibernating` and submits an async `.hibernate_push` job (uploading `egg.db` and releasing `lease.json`), clearing the slot once the worker completes; without S3 (or if submission falls back synchronously), it increments `hibernations_total` and clears the slot immediately. The worker process stays alive for other Eggs. Worker death is reaped and fails affected connections with `502 "pool worker exited"`, increments crashes, and clears slots.
 
 ### Deploy Invalidation
 
@@ -95,7 +95,8 @@ Path resolution: the entry path and any explicit `--boot-js`/`--pool-boot-js` ov
    - `StaticSlotPool(N)` uses a `[N]u16` free stack (`free_len`) and an `[N / 64]u64` ownership bitset (`in_use_count`).
    - `acquire`/`release` are O(1); `release` is LIFO. Assertions enforce `free_len + in_use_count == N`, no double-free, and in-bounds access. Compile-time asserts require `N > 0`, `N % 64 == 0`, and `N < maxInt(u16)`.
    - Used for Egg slots (`MAX_EGGS = 128`), connection slots (`MAX_CONNS = 128`), and zygote slots (`MAX_ZYGOTES = 64`).
-   - `UpstreamPool` is a fixed `[MAX_CONNS]` SoA array of idle keep-alive sockets keyed by `(port, epoch)` with idle timestamps and hit/miss counters; no heap allocation.
+   - `UpstreamPool` is a fixed `[MAX_CONNS]` SoA array of idle keep-alive sockets keyed by `(port, epoch)` with idle timestamps and hit/miss counters; `PeerPool` (`src/net/upstream_pool.zig`) is a fixed `[MAX_CONNS]` SoA pool keyed by exact `IpAddress` for keep-alive cross-node HTTP forwarding (`buildPeerForwardRequestMode`). All listen, client, upstream, peer-forward, reconnect, and S3 TCP sockets set `TCP_NODELAY`.
+   - `S3WorkerPool` (`src/storage/s3_worker.zig`) uses fixed power-of-two `RingQueue` buffers (`MAX_S3_JOBS = 64`, `MAX_S3_DONE = 128`, `S3_WORKER_THREADS = 4`, `in_flight` backpressure rejecting submits when `in_flight >= MAX_S3_JOBS`) with self-contained fixed-size job/result structs and `xev.Async` wakeup (`onS3Wake`).
    - `HibernatedConnQueue` is a fixed 16 KB ring buffer holding up to 16 WS frames per parked connection.
 2. **Compile-Time Caps (`src/core/config.zig`)**
    - `MAX_EGGS = 128`, `MAX_CONNS = 128`, `MAX_APPS = 16`, `MAX_REGION_PEERS = 16`, `MAX_ALLOWED_PEERS = 16`, `MAX_WAL_SEGMENTS = 128`, `MAX_ALARMS = 256`, `MAX_EGG_ID_LEN = 64`, `MAX_APP_NAME_LEN = 32`.
@@ -103,9 +104,11 @@ Path resolution: the entry path and any explicit `--boot-js`/`--pool-boot-js` ov
    - Other modules define `MAX_ZYGOTES = 64` (`zygote.zig`), `MAX_POOL_WORKERS = 16` (`worker_pool.zig`), `MAX_MIGRATIONS = 32` (`migration.zig`), `MAX_WAKE_QUEUE_BYTES = 16384` / `MAX_WAKE_QUEUE_FRAMES = 16` (`ws_sse.zig`), `MAX_WAL_FRAMES = 4096` (`wal.zig`), and `MAX_ETAG_LEN = 128` (`s3.zig`). Request validation in `http.zig` caps paths at 256 segments.
    - Timers/timeouts: `SWEEP_INTERVAL_MS = 100` (idle hibernation, backups, alarms, remote alarm scan, WS/SSE hibernation, lease renew, stalled-conn checks), `HATCH_PROBE_INTERVAL_MS = 1` (dedicated `hatch_timer`, active only while an Egg is hatching), `HATCH_TIMEOUT_MS = 5000`, `HIBERNATE_GRACE_MS = 2000`, `HEADER_READ_TIMEOUT_MS = 10000`, `BODY_IO_TIMEOUT_MS = 30000`, `KEEP_ALIVE_IDLE_TIMEOUT_MS = 15000`, `UPSTREAM_POOL_IDLE_MS = 10000`, `S3_IO_TIMEOUT_SEC = 10`, `INTERNAL_IO_TIMEOUT_SEC = 2`, `LEASE_TTL_MS = 60000`, `LEASE_RENEW_MS = 20000`, `WS_HIBERNATE_KEEPALIVE_MS = 15000`.
 3. **Struct-of-Arrays (SoA) Tables**
-   - `src/lifecycle/egg_table.zig`: hot columns `states`, `app_idx`, `ports`, `in_flight`, `pids`, `last_active_ms`, `hatch_started_ms`, `hibernate_started_ms`, `last_backup_ms`, `last_lease_renew_ms`, `lease_expires_wall_ms`, `snapshot_base_epoch`, `wal_seq`, `wal_offset`, `reload_pending`, `epochs`, `slot_gen`; cold columns `ids`, `egg_dirs`, `etags`, `internal_tokens`; plus `StaticSlotPool(MAX_EGGS)` and counters. `slot_gen` increments on every slot allocation so stale connections/keep-alive sockets cannot reference a reused slot.
+   - `src/lifecycle/egg_table.zig`: hot columns `states`, `app_idx`, `ports`, `in_flight`, `pids`, `last_active_ms`, `hatch_started_ms`, `hibernate_started_ms`, `last_backup_ms`, `last_lease_renew_ms`, `lease_expires_wall_ms`, `snapshot_base_epoch`, `wal_seq`, `wal_offset`, `reload_pending`, `epochs`, `slot_gen`, `s3_synced`; cold columns `ids`, `egg_dirs`, `etags`, `internal_tokens`; plus `StaticSlotPool(MAX_EGGS)` and counters. `slot_gen` increments on every slot allocation so stale connections, keep-alive sockets, and async S3 completions cannot reference a reused slot.
    - `src/lifecycle/alarm.zig`: hot columns `active`, `app_idx`, `fire_at_ms`; cold columns `ids`; `active_count`, `fired_total`.
-   - `src/net/upstream_pool.zig`: `in_use`, `ports`, `epochs`, `fds`, `idle_since_ms`; counters.
+   - `src/net/upstream_pool.zig`: `UpstreamPool` (`in_use`, `ports`, `epochs`, `fds`, `idle_since_ms`) and `PeerPool` (`in_use`, `addrs`, `fds`, `idle_since_ms`); counters.
+   - `src/storage/s3.zig`: `resolveHostPort` provides IP-literal fast-path parsing plus bounded `getaddrinfo` DNS resolution (`MAX_DNS_HOST_LEN = 253`, `MAX_DNS_RESULTS = 32`) shared by S3 requests, peer forwarding, and `eggs deploy`.
+   - `src/storage/s3_worker.zig`: `submit_q` (`RingQueue(S3Job, MAX_S3_JOBS)`), `done_q` (`RingQueue(S3Result, MAX_S3_DONE)`), `in_flight`, `alarm_scan_items[MAX_SCANNED_ALARMS]`, and 4 worker threads.
    - `src/lifecycle/zygote.zig`: `states`, `app_idx`, `ports`, `pids`, `ready_fds`, `started_ms`, `tokens`; counters.
    - `src/lifecycle/worker_pool.zig`: `states`, `app_idx`, `worker_slot`, `ports`, `pids`, `started_ms`, `tokens`.
    - `src/net/migration.zig`: `states`, `app_idx`, `ids`, `id_lens`, `started_ms`; counters.
@@ -239,7 +242,7 @@ After `pollHatchingEggs`, each 100 ms `onSweepTimer` tick does:
    - `hibernating`: if `now - hibernate_started_ms > 2000` (`HIBERNATE_GRACE_MS`), send `SIGKILL` (next reap counts as crash).
    - `hibernateEggSlot` in pool mode synchronously sends internal hibernate, releases local lease, pushes S3 snapshot/releases remote lease, increments `hibernations_total`, and clears the slot. In process mode it calls `beginHibernate`, closes `upstream_pool` for that port, sends `/__eggs/hibernate`, falling back to `SIGTERM`.
    - S3 lease renew/fence: if S3 enabled, first check `lease_expires_wall_ms`; if wall clock ≥ expiry, fence with reason `ttl_expired`. Otherwise only every `LEASE_RENEW_MS` (20 s), PUT `lease.json` with `If-Match` stored ETag and refreshed `expires_ms = now + 60 s`. `.ok` extends expiry; `.lost_lease` (412/409) fences with reason `cas_conflict`; `.transient_error` is ignored until next interval. `fenceEgg` logs `egg_lease_fenced`, fails/closes connections for that Egg (waiting connections get `503 "egg lease fenced"`), closes pooled upstream sockets, kills the process (`SIGKILL`) or asks the pool worker to hibernate, clears the slot, and increments `lease_fences_total`.
-2. `upstream_pool.sweepExpired(now, UPSTREAM_POOL_IDLE_MS)`.
+2. `upstream_pool.sweepExpired(now, UPSTREAM_POOL_IDLE_MS)`, `peer_pool.sweepExpired(now, UPSTREAM_POOL_IDLE_MS)`, and `drainS3Completions()` (also triggered immediately via `xev.Async` callback `onS3Wake`). Async S3 jobs offload `hatch_sync`, `lease_renew`, `backup`, `hibernate_push`, `alarm_scan`, `push_alarm`, and `delete_alarm` off the main event loop, guarded per slot by in-flight flags and `slot_gen`. On `SIGINT`/`SIGTERM`, `Server.destroy` calls `hibernateWarmEggsForShutdown()` and `drainHibernatingOnShutdown()` (polling up to `SHUTDOWN_DRAIN_MAX_POLLS = 80` × `25 ms` = `2 s` for child exits and async S3 snapshot/lease releases) before calling `s3_worker.stop()`.
 3. `sweepZygotes`: reaps exited zygotes, polls ready pipes/health, and maintains up to `--zygote-pool` slots per registered app (`MAX_ZYGOTES = 64` total).
 4. `sweepWsSseHibernation`: parks idle WS/SSE connections into `parking_ws_sse` (draining upstream close), sends serialized parked SSE keepalive comments, and retries `waking_ws_sse` connections waiting for reaped/hibernating Eggs.
 5. `sweepRemoteAlarms`: when S3 enabled and `alarm_scan_interval_ms > 0`, every interval calls `storage.listRemoteAlarmKeys` (`GET /<bucket>?list-type=2&prefix=eggs%2F`), parses up to 32 keys (`eggs/<app>/<id>/alarm.json`, exact two path segments, valid names), skips unknown apps, skips Eggs already resident or already in `AlarmTable`, and pulls `fire_at_ms` via `pullRemoteAlarm` into the table.
@@ -368,6 +371,8 @@ eggs/
 ├── LICENSE                   # Mozilla Public License 2.0 (MPL-2.0)
 ├── Makefile                  # build, build-standalone(-local), install(-standalone), fmt, test, ci, fuzz, cov, bench, doctor
 ├── README.md                 # Overview & quickstart
+├── Dockerfile                # Multi-stage Debian-to-Alpine Linux io_uring image (optional IO_URING=false)
+├── .dockerignore             # Docker build context exclusions
 ├── build.zig                 # Zig 0.17.1 build (eggs, fuzz, tests, -Dio_uring, -Dstrip, -Dembed-ff)
 ├── build.zig.zon             # Package manifest (fetches libxev via git URL)
 ├── install.sh                # Standalone installer with SHA-256 verification
@@ -409,7 +414,7 @@ eggs/
 │   │   ├── counting_allocator.zig # Allocation-counting test allocator
 │   │   ├── log.zig           # Stack-buffered JSONL / pretty TTY event logger (stderr)
 │   │   ├── pool.zig          # StaticSlotPool(N)
-│   │   ├── pool_fuzz.zig     # Slot pool fuzzer
+│   │   ├── pool_fuzz.zig     # StaticSlotPool + PeerPool stateful fuzzer
 │   │   ├── ui.zig            # Banner, pretty logs, usage text, arg/deploy formatting
 │   │   ├── upgrade.zig       # Self-upgrade semver, SHA-256, Ed25519 manifest check, atomic swap
 │   │   └── xev.zig           # libxev backend selection shim
@@ -418,10 +423,10 @@ eggs/
 │   │   ├── http_fuzz.zig     # HTTP parser/router fuzzer
 │   │   ├── migration.zig     # Migration state table, region-hint/query parser, remote alarm JSON codec
 │   │   ├── migration_fuzz.zig # Migration/alarm codec fuzzer
-│   │   ├── upstream_pool.zig # Fixed-capacity idle keep-alive upstream socket pool
+│   │   ├── upstream_pool.zig # Fixed-capacity UpstreamPool & PeerPool idle keep-alive socket pools
 │   │   ├── ws_sse.zig        # WS frame parser/encoder, SSE helpers, hibernated wake queue
 │   │   ├── ws_sse_fuzz.zig   # WS/SSE frame/queue fuzzer
-│   │   └── server.zig        # Event loop, connection state machine, streaming, WS tunnel/hibernation, timers, deploy, alarms, migration, WAL backup
+│   │   └── server.zig        # Event loop, connection state machine, streaming, WS tunnel/hibernation, timers, deploy, alarms, migration, WAL backup, async S3 wakeup
 │   ├── lifecycle/
 │   │   ├── egg_table.zig     # SoA EggTable, ff spawn, lease/pull, activate, reap/crash/hibernate, LRU selection
 │   │   ├── egg_table_fuzz.zig # EggTable lifecycle fuzzer
@@ -434,8 +439,9 @@ eggs/
 │   │   └── worker_pool_fuzz.zig # Worker pool fuzzer
 │   └── storage/
 │       ├── lease.zig         # Egg directory layout & local epoch lease
-│       ├── s3.zig            # S3/R2 endpoint parse, SigV4, CAS lease/renew, peer check, snapshot pull/push, WAL segments/manifest, remote alarms
-│       ├── s3_fuzz.zig       # S3 parser/lease fuzzer
+│       ├── s3.zig            # S3/R2 endpoint parse, DNS resolveHostPort, TCP_NODELAY, SigV4, CAS lease/renew, peer check, snapshot pull/push, WAL segments/manifest, remote alarms
+│       ├── s3_worker.zig     # Fixed-capacity async S3 worker pool (RingQueue + 4 threads + in_flight backpressure)
+│       ├── s3_fuzz.zig       # S3 parser/lease + worker RingQueue fuzzer
 │       ├── wal.zig           # SQLite WAL header/frame parser, checksum/delta, manifest codec, tail validation
 │       └── wal_fuzz.zig      # WAL/manifest fuzzer
 └── test/
@@ -449,4 +455,4 @@ eggs/
     └── zygote_lru.test.sh    # Zygote claims + LRU eviction integration
 ```
 
-Unit tests are embedded in source files and imported by `src/unit_tests.zig` (`core/counting_allocator.zig`, `core/pool.zig`, `core/config.zig`, `core/ui.zig`, `core/upgrade.zig`, `net/http.zig`, `net/upstream_pool.zig`, `net/ws_sse.zig`, `net/migration.zig`, `storage/lease.zig`, `storage/s3.zig`, `storage/wal.zig`, `lifecycle/alarm.zig`, `lifecycle/egg_table.zig`, `lifecycle/runtime_assets.zig`, `lifecycle/zygote.zig`, `lifecycle/worker_pool.zig`, and `safety_tests.zig`).
+Unit tests are embedded in source files and imported by `src/unit_tests.zig` (`core/counting_allocator.zig`, `core/pool.zig`, `core/config.zig`, `core/ui.zig`, `core/upgrade.zig`, `net/http.zig`, `net/upstream_pool.zig`, `net/ws_sse.zig`, `net/migration.zig`, `storage/lease.zig`, `storage/s3.zig`, `storage/s3_worker.zig`, `storage/wal.zig`, `lifecycle/alarm.zig`, `lifecycle/egg_table.zig`, `lifecycle/runtime_assets.zig`, `lifecycle/zygote.zig`, `lifecycle/worker_pool.zig`, and `safety_tests.zig`).

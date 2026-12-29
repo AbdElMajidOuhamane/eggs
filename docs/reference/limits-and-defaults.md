@@ -125,7 +125,13 @@ Only `egg.db` is uploaded as a snapshot; SQLite `-wal` and `-shm` sidecar files 
 | `MAX_MIGRATIONS` | `32` | Maximum in-flight entries in the migration table |
 | `MAX_WAKE_QUEUE_BYTES` | `16384` (16 KB) | Per-connection buffered wake queue for a parked WebSocket |
 | `MAX_WAKE_QUEUE_FRAMES` | `16` | Per-connection buffered frame count for a parked WebSocket (overflow closes with code 1013) |
-| `MAX_POOL_SOCKETS` | `MAX_CONNS` (`128`) | Maximum idle upstream keep-alive TCP sockets in `UpstreamPool` |
+| `MAX_POOL_SOCKETS` | `MAX_CONNS` (`128`) | Maximum idle keep-alive TCP sockets in each pool (`UpstreamPool` and `PeerPool`) |
+| `MAX_S3_JOBS` (`s3_worker.zig`) | `64` | Maximum queued/in-flight async S3 jobs before backpressure rejects submissions |
+| `MAX_S3_DONE` (`s3_worker.zig`) | `128` | Completion ring buffer capacity (`MAX_S3_JOBS * 2`) preventing overflow |
+| `S3_WORKER_THREADS` (`s3_worker.zig`) | `4` | Background worker threads executing blocking S3/R2 HTTP/TLS operations |
+| `MAX_SCANNED_ALARMS` (`s3_worker.zig`) | `32` | Maximum remote `alarm.json` entries returned per periodic `ListObjectsV2` scan |
+| `MAX_DNS_HOST_LEN` (`s3.zig`) | `253` | Maximum hostname length accepted by `resolveHostPort` |
+| `MAX_DNS_RESULTS` (`s3.zig`) | `32` | Maximum `addrinfo` entries inspected per DNS lookup |
 | `MAX_WAL_FRAMES` | `4096` | Maximum SQLite WAL frames inspected per WAL parse/delta |
 | `MAX_ETAG_LEN` | `128` | Maximum stored S3 ETag length; ETag values must be non-empty non-space printable ASCII (`0x21`–`0x7e`) or they are ignored/rejected as invalid conditional headers |
 | Path segment cap (`http.zig`) | `256` | Maximum `/`-separated path segments accepted in a request target (request validation) |
@@ -150,6 +156,7 @@ Only `egg.db` is uploaded as a snapshot; SQLite `-wal` and `-shm` sidecar files 
 | `INTERNAL_IO_TIMEOUT_SEC` | `2` | Socket timeout for daemon↔Egg internal control requests |
 | `LEASE_TTL_MS` | `60000` | Remote S3 lease expiration TTL written to `expires_ms` |
 | `LEASE_RENEW_MS` | `20000` | Interval between remote lease renewals for warm Eggs |
+| `SHUTDOWN_DRAIN_MAX_POLLS` (`server.zig`) | `80` | Max `25 ms` shutdown drain polls (up to `2000 ms`) for hibernating actors and async S3 pushes/lease releases on `SIGTERM` |
 | `WS_HIBERNATE_KEEPALIVE_MS` | `15000` | SSE comment keepalive interval for parked SSE connections |
 
 Each preallocated `Conn` contains a 32 KB read buffer, a 64 KB write buffer, a 16 KB hibernated-connection wake queue, and a 132-byte parked-pong buffer (about 112 KB of buffers plus struct/completions and parked-connection metadata), so a full pool of 128 connections preallocates roughly 14 MB of buffers.

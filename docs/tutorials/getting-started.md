@@ -29,6 +29,20 @@ The Fairyfly bootstrappers (`runtime/egg_boot.js` and `runtime/egg_pool_worker.j
 
 On Linux, `eggs` uses `io_uring` by default. If `io_uring` is unavailable on your host kernel or container, `eggs` prints `eggs: io_uring unavailable; rebuild with -Dio_uring=false for epoll` and exits — use the Linux `epoll` release binary instead, or on Docker pass `--security-opt seccomp=seccomp-iouring.json` so `io_uring` and `--simple-sandbox` both work.
 
+### Docker (Linux `io_uring`)
+
+Build from the included multi-stage `Dockerfile` (`debian:bookworm` → `alpine:3.24`, static musl standalone binary with embedded `ff` running as non-root `app`):
+
+```sh
+docker build -t eggs .
+# Optional epoll fallback: docker build --build-arg IO_URING=false -t eggs:epoll .
+
+docker run --rm \
+  --security-opt seccomp=seccomp-iouring.json \
+  -p 127.0.0.1:8787:8787 \
+  eggs --host 0.0.0.0 --port 8787 --data-dir /data --entry /app/counter.js
+```
+
 ## 1. Run Your First Egg (`counter.js`)
 
 Create a minimal SQLite-backed counter `counter.js`:

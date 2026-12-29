@@ -25,8 +25,8 @@
 - **Process-level isolation**: By default each active Egg runs in its own `ff` (QuickJS-ng) OS process with deny-by-default `--allow-read/write/net/env`, heap/stack/CPU/log/connection/wall-timeout caps, `FF_WATCH_PARENT` orphan cleanup, and Linux Landlock + seccomp-bpf (`--simple-sandbox`). Optional `--zygote-pool` pre-warms standby processes per app, and `--isolation=pool --pool-workers N` multiplexes Eggs into shared workers with per-Egg SQLite/context isolation.
 - **Private SQLite per Egg**: Every Egg gets its own `<egg_dir>/egg.db` (WAL + `synchronous=NORMAL`) that survives hibernation and syncs to S3/R2 when configured (snapshots, incremental WAL segments + manifests, and remote alarms).
 - **Fast hatch & scale-to-zero**: Cold Eggs hatch on demand with a 1 ms readiness probe (`hatch_timer`) or a claimed zygote, then hibernate cleanly (`onHibernate` + `PRAGMA wal_checkpoint(TRUNCATE)`) to **0 MiB RAM** when idle. `--max-active-eggs` bounds warm Eggs with LRU eviction, and `--ws-hibernate-ms` parks idle WebSockets/SSE streams so Eggs can hibernate while clients stay connected.
-- **HTTP, streaming, WebSockets & alarms**: Fixed-buffer HTTP/1.1 streaming, an upstream keep-alive socket pool for framed responses, bidirectional WebSocket tunneling, and durable wake-up alarms (`ctx.setAlarm` / `onAlarm`, plus S3 `alarm.json` replication and discovery).
-- **Cluster-ready**: Optional S3/R2 conditional leases with 60 s TTL renewal/fencing, periodic WAL/snapshot backups, transparent peer forwarding and region affinity (`--region`, `--region-peer`, `X-Egg-Region`), live migration (`POST /_eggs/migrate/<id>`), rolling `eggs deploy`, Prometheus metrics (18 metrics), and TTY-aware pretty/JSONL logs.
+- **HTTP, streaming, WebSockets & alarms**: Fixed-buffer HTTP/1.1 streaming with `TCP_NODELAY` across all TCP sockets, upstream Egg & cross-node peer keep-alive socket pools (`UpstreamPool` / `PeerPool`), bidirectional WebSocket tunneling, and durable wake-up alarms (`ctx.setAlarm` / `onAlarm`, plus S3 `alarm.json` replication and discovery).
+- **Cluster-ready**: Optional S3/R2 conditional leases with 60 s TTL renewal/fencing, an async S3 worker pool (`S3WorkerPool`, 4 threads + bounded `RingQueue` + `xev.Async` wakeup) keeping cold-hatch sync, backups, hibernation pushes, and remote alarm scans off the event loop, DNS hostname resolution (`resolveHostPort`) for S3/peers/`eggs deploy`, graceful `SIGTERM` S3 flush & lease release, transparent peer forwarding and region affinity (`--region`, `--region-peer`, `X-Egg-Region`), live migration (`POST /_eggs/migrate/<id>`), rolling `eggs deploy`, Prometheus metrics (18 metrics), and TTY-aware pretty/JSONL logs.
 
 ---
 
@@ -105,10 +105,13 @@ curl -s http://127.0.0.1:8787/eggs/alpha/count         # {"id":"alpha","count":2
 
 ### Linux Docker (`io_uring` + `--simple-sandbox`)
 
-Run with the included default-deny seccomp profile so `io_uring`, Landlock, and seccomp-bpf all work together (`Seccomp: 2`):
+Build the minimal multi-stage image (`debian:bookworm` build → `alpine:3.24` runtime, non-root `app` user, static musl `io_uring` binary with embedded `ff`; pass `--build-arg IO_URING=false` for the `epoll` backend), then run with the included default-deny seccomp profile so `io_uring`, Landlock, and seccomp-bpf all work together (`Seccomp: 2`):
 
 ```sh
-docker run --rm --security-opt seccomp=seccomp-iouring.json ...
+docker build -t eggs:local .
+docker run --rm --security-opt seccomp=seccomp-iouring.json \
+  -p 127.0.0.1:8787:8787 \
+  eggs:local --host 0.0.0.0 --port 8787 --data-dir /data --entry /app/your-actor.js
 ```
 
 ---

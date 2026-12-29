@@ -42,6 +42,10 @@ zig build -Doptimize=ReleaseFast -Dembed-ff=/path/to/ff
 
 # Run without installing via the build run step
 zig build run -- --entry examples/counter.js --port 8787
+
+# Multi-stage Linux Docker image (debian:bookworm -> alpine:3.24, io_uring + embedded ff)
+docker build -t eggs:local .
+docker build --build-arg IO_URING=false -t eggs:epoll .   # epoll fallback
 ```
 
 The `Makefile` wraps common tasks:
@@ -96,7 +100,7 @@ make fuzz-one FUZZ=http SEED=123 EVENTS=1000000
 make fuzz-canary                           # expected to FAIL (verifies failures propagate)
 ```
 
-Targets: `http`, `ws_sse`, `migration`, `config`, `pool`, `alarm`, `egg_table`, `zygote`, `worker_pool`, `s3`, `wal`, plus `smoke` (runs every target with each target's fast CI event cap and seed 123) and `canary` (always errors, used to prove failure propagation). Usage: `fuzz <target|smoke> [seed] [--events-max=N]`. Seeds accept decimal or a 40-hex-character value.
+Targets: `http`, `ws_sse`, `migration`, `config`, `pool` (covers both `StaticSlotPool` and `PeerPool`), `alarm`, `egg_table`, `zygote`, `worker_pool`, `s3` (covers S3 parsers, SigV4, lease checks, and `s3_worker.RingQueue`), `wal`, plus `smoke` (runs every target with each target's fast CI event cap and seed 123) and `canary` (always errors, used to prove failure propagation). Usage: `fuzz <target|smoke> [seed] [--events-max=N]`. Seeds accept decimal or a 40-hex-character value.
 
 **Success check:** each run prints `fuzz done target=<name> seed=<n>`; `smoke` prints `fuzz smoke ok`.
 
@@ -124,7 +128,7 @@ The verification script starts local daemons with a mock S3/webhook server and c
 
 ## 6. Run Benchmarks
 
-Run the native Zig micro-benchmarks (`src/bench_native.zig`) to print ops/s, p50/p99/p99.9 latency, and allocation counts for zero-allocation subsystems (HTTP parser/router, slot pools, alarms, Egg table):
+Run the 10 native Zig micro-benchmarks (`src/bench_native.zig`) to print ops/s, p50/p99/p99.9 latency, and allocation counts for zero-allocation subsystems (HTTP parser/forward/rewrite, `StaticSlotPool`, `PeerPool`, `s3_worker.RingQueue`, alarms, Egg table, UI formatting, and CLI config parsing):
 
 ```sh
 zig build bench -Doptimize=ReleaseFast
