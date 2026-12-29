@@ -789,11 +789,12 @@ pub const Server = struct {
             return;
         };
 
-        if (self.eggs.findByKey(app_i, id)) |egg_idx| {
-            const egg_dir = self.eggs.getEggDir(egg_idx);
-            if (egg_dir.len > 0) alarm_mod.writeAlarmFile(self.io, egg_dir, fire_at) catch {};
-        }
-        if (self.cfg.s3Enabled()) {
+        if (!self.cfg.s3Enabled()) {
+            if (self.eggs.findByKey(app_i, id)) |egg_idx| {
+                const egg_dir = self.eggs.getEggDir(egg_idx);
+                if (egg_dir.len > 0) alarm_mod.writeAlarmFile(self.io, egg_dir, fire_at) catch {};
+            }
+        } else {
             self.submitPushAlarm(app_name, id, fire_at);
         }
 
@@ -863,8 +864,23 @@ pub const Server = struct {
         self.sendJson(conn, 200, "OK", body);
     }
 
+    fn syncAndClearLocalAlarmOnMigrate(self: *Server, egg_dir: []const u8, app_name: []const u8, id: []const u8) void {
+        assert(self.cfg.s3Enabled());
+        assert(id.len > 0);
+        if (alarm_mod.readAlarmFile(self.io, egg_dir)) |fire_at| {
+            storage.pushRemoteAlarm(self.io, self.allocator, self.cfg, app_name, id, fire_at) catch {};
+            alarm_mod.deleteAlarmFile(self.io, egg_dir);
+        }
+    }
+
     fn flushAndReleaseForMigration(self: *Server, idx: u16, app_name: []const u8, id: []const u8, now_ms: i64) void {
+        assert(idx < config.MAX_EGGS);
+        assert(self.eggs.states[idx] != .free);
+        const app_i = self.eggs.app_idx[idx];
         if (self.cfg.isolation == .pool) {
+            if (self.cfg.s3Enabled()) {
+                self.syncAndClearLocalAlarmOnMigrate(self.eggs.getEggDir(idx), app_name, id);
+            }
             self.hibernateEggSlot(idx, now_ms);
             if (self.s3_hibernate_in_flight[idx]) {
                 var polls: u32 = 0;
@@ -873,6 +889,9 @@ pub const Server = struct {
                     const ts = std.c.timespec{ .sec = 0, .nsec = @intCast(SHUTDOWN_DRAIN_POLL_NS) };
                     _ = std.c.nanosleep(&ts, null);
                 }
+            }
+            if (self.cfg.s3Enabled()) {
+                _ = self.alarms.cancel(app_i, id);
             }
             return;
         }
@@ -898,6 +917,8 @@ pub const Server = struct {
             }
         }
         if (self.cfg.s3Enabled()) {
+            self.syncAndClearLocalAlarmOnMigrate(egg_dir, app_name, id);
+            _ = self.alarms.cancel(app_i, id);
             var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
             if (std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir})) |db_path| {
                 storage.pushSnapshot(self.io, self.allocator, self.cfg, app_name, id, db_path, epoch) catch {};
@@ -2840,6 +2861,11 @@ pub const Server = struct {
             _ = self.sendEggInternalPost(egg_idx, "/__eggs/hibernate");
             lease.releaseLease(self.io, egg_dir, epoch, now_ms);
             if (self.cfg.s3Enabled()) {
+                if (alarm_mod.readAlarmFile(self.io, egg_dir)) |fire_at| {
+                    self.alarms.set(app_i, egg_id, fire_at) catch {};
+                    self.submitPushAlarm(app_name, egg_id, fire_at);
+                    alarm_mod.deleteAlarmFile(self.io, egg_dir);
+                }
                 var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
                 if (self.s3_worker.active) {
                     var job: s3_worker_mod.S3Job = .{
@@ -2898,11 +2924,14 @@ pub const Server = struct {
         @memcpy(self.eggs.egg_dirs[idx][0..egg_dir_abs.len], egg_dir_abs);
         self.eggs.egg_dir_lens[idx] = @intCast(egg_dir_abs.len);
 
-        if (self.cfg.s3Enabled() and !self.eggs.s3_synced[idx]) {
-            var db_abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
-            const db_abs = try std.fmt.bufPrint(&db_abs_buf, "{s}/egg.db", .{egg_dir_abs});
-            if (try self.eggs.syncRemoteOnHatch(idx, self.io, self.cfg, self.allocator, app_name, egg_id, db_abs, now_ms)) |peer| {
-                return .{ .owned_by_peer = peer };
+        if (self.cfg.s3Enabled()) {
+            alarm_mod.deleteAlarmFile(self.io, egg_dir_abs);
+            if (!self.eggs.s3_synced[idx]) {
+                var db_abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+                const db_abs = try std.fmt.bufPrint(&db_abs_buf, "{s}/egg.db", .{egg_dir_abs});
+                if (try self.eggs.syncRemoteOnHatch(idx, self.io, self.cfg, self.allocator, app_name, egg_id, db_abs, now_ms)) |peer| {
+                    return .{ .owned_by_peer = peer };
+                }
             }
         }
 
@@ -3069,8 +3098,15 @@ pub const Server = struct {
             switch (self.eggs.states[egg_idx]) {
                 .free, .hatching => {},
                 .warm => {
-                    if (alarm_mod.readAlarmFile(self.io, self.eggs.getEggDir(egg_idx))) |fire_at| {
-                        self.alarms.set(self.eggs.app_idx[egg_idx], self.eggs.getId(egg_idx), fire_at) catch {};
+                    const egg_dir = self.eggs.getEggDir(egg_idx);
+                    if (alarm_mod.readAlarmFile(self.io, egg_dir)) |fire_at| {
+                        const app_i = self.eggs.app_idx[egg_idx];
+                        const egg_id = self.eggs.getId(egg_idx);
+                        self.alarms.set(app_i, egg_id, fire_at) catch {};
+                        if (self.cfg.s3Enabled()) {
+                            self.submitPushAlarm(self.cfg.apps[app_i].name, egg_id, fire_at);
+                            alarm_mod.deleteAlarmFile(self.io, egg_dir);
+                        }
                     }
                     if (self.eggs.in_flight[egg_idx] == 0 and
                         (self.eggs.reload_pending[egg_idx] or
@@ -3359,6 +3395,10 @@ pub const Server = struct {
 
         if (alarm_mod.readAlarmFile(self.io, egg_dir)) |fire_at| {
             self.alarms.set(app_i, egg_id, fire_at) catch {};
+            if (self.cfg.s3Enabled()) {
+                self.submitPushAlarm(app_name, egg_id, fire_at);
+                alarm_mod.deleteAlarmFile(self.io, egg_dir);
+            }
         }
         lease.releaseLease(self.io, egg_dir, self.eggs.epochs[slot_idx], now_ms);
         self.eggs.hibernations_total += 1;
@@ -3447,6 +3487,8 @@ pub const Server = struct {
         switch (out) {
             .acquired => |acq| {
                 self.eggs.applyRemoteLeaseAndPull(idx, acq.lease, acq.pull);
+                const egg_dir = self.eggs.getEggDir(idx);
+                if (egg_dir.len > 0) alarm_mod.deleteAlarmFile(self.io, egg_dir);
                 const now_ms = egg_table.nowMs();
                 const spawn_out = self.hatchOrClaimEgg(idx, now_ms) catch |err| {
                     log.emit(self.cfg.node_id, "egg_hatch_error", app_name, egg_id, "\"err\":\"{s}\"", .{@errorName(err)});
@@ -3472,6 +3514,9 @@ pub const Server = struct {
                     },
                     .owned_by_peer => |peer| {
                         self.pending_alarm[idx] = false;
+                        _ = self.alarms.cancel(app_i, egg_id);
+                        const pdir = self.eggs.getEggDir(idx);
+                        if (pdir.len > 0) alarm_mod.deleteAlarmFile(self.io, pdir);
                         self.forwardWaitingToPeer(idx, slot_gen, app_name, egg_id, peer);
                         self.eggs.clearSlot(idx);
                     },
@@ -3479,6 +3524,9 @@ pub const Server = struct {
             },
             .owned_by_peer => |peer| {
                 self.pending_alarm[idx] = false;
+                _ = self.alarms.cancel(app_i, egg_id);
+                const pdir = self.eggs.getEggDir(idx);
+                if (pdir.len > 0) alarm_mod.deleteAlarmFile(self.io, pdir);
                 self.forwardWaitingToPeer(idx, slot_gen, app_name, egg_id, peer);
                 self.eggs.clearSlot(idx);
             },

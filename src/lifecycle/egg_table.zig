@@ -269,9 +269,12 @@ pub const EggTable = struct {
         );
         self.egg_dir_lens[idx] = @intCast(paths.egg_dir.len);
 
-        if (cfg.s3Enabled() and !self.s3_synced[idx]) {
-            if (try self.syncRemoteOnHatch(idx, io, cfg, allocator, app_spec.name, egg_id, paths.db_path, now_ms)) |peer| {
-                return .{ .owned_by_peer = peer };
+        if (cfg.s3Enabled()) {
+            alarm_mod.deleteAlarmFile(io, paths.egg_dir);
+            if (!self.s3_synced[idx]) {
+                if (try self.syncRemoteOnHatch(idx, io, cfg, allocator, app_spec.name, egg_id, paths.db_path, now_ms)) |peer| {
+                    return .{ .owned_by_peer = peer };
+                }
             }
         }
 
@@ -326,9 +329,12 @@ pub const EggTable = struct {
         const paths = try lease.prepareEggDir(io, cfg.data_dir, app_spec.name, egg_id, &self.egg_dirs[idx], &db_buf);
         self.egg_dir_lens[idx] = @intCast(paths.egg_dir.len);
 
-        if (cfg.s3Enabled() and !self.s3_synced[idx]) {
-            if (try self.syncRemoteOnHatch(idx, io, cfg, allocator, app_spec.name, egg_id, paths.db_path, now_ms)) |peer| {
-                return .{ .owned_by_peer = peer };
+        if (cfg.s3Enabled()) {
+            alarm_mod.deleteAlarmFile(io, paths.egg_dir);
+            if (!self.s3_synced[idx]) {
+                if (try self.syncRemoteOnHatch(idx, io, cfg, allocator, app_spec.name, egg_id, paths.db_path, now_ms)) |peer| {
+                    return .{ .owned_by_peer = peer };
+                }
             }
         }
 
@@ -391,6 +397,8 @@ pub const EggTable = struct {
         switch (lease_res) {
             .owned_by_peer => |peer| return peer,
             .acquired => |rlease| {
+                const egg_dir = self.getEggDir(idx);
+                if (egg_dir.len > 0) alarm_mod.deleteAlarmFile(io, egg_dir);
                 const pull_res = try storage.pullSnapshot(io, allocator, cfg, app_name, egg_id, db_path, rlease.epoch);
                 self.applyRemoteLeaseAndPull(idx, rlease, pull_res);
                 return null;
@@ -653,9 +661,13 @@ pub const EggTable = struct {
         const app_name = cfg.apps[app_i].name;
         const egg_id = self.getId(slot_idx);
 
-        if (alarms) |al| {
-            if (alarm_mod.readAlarmFile(io, egg_dir)) |fire_at| {
+        if (alarm_mod.readAlarmFile(io, egg_dir)) |fire_at| {
+            if (alarms) |al| {
                 al.set(app_i, egg_id, fire_at) catch {};
+            }
+            if (cfg.s3Enabled()) {
+                storage.pushRemoteAlarm(io, allocator, cfg, app_name, egg_id, fire_at) catch {};
+                alarm_mod.deleteAlarmFile(io, egg_dir);
             }
         }
 

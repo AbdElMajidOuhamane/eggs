@@ -219,4 +219,12 @@ sleep 1.4
 curl -sf http://127.0.0.1:18799/eggs/m1/ | grep -q '"count":2'
 curl -sf http://127.0.0.1:18799/eggs/m1/ | grep -q '"alarms":1'
 
+# 5. Regression: stale local alarm.txt on Node 1 must not double-fire when m1 migrates back.
+printf '1\n' > "$TMP_DIR/n1/eggs/m1/alarm.txt"
+curl -sf -X POST -H "Authorization: Bearer mig_tok" "http://127.0.0.1:18799/_eggs/migrate/m1?region=us-east" | grep -q '"migrated":true'
+curl -sf http://127.0.0.1:18797/eggs/m1/ | grep -q '"count":2'
+sleep 1.0
+curl -sf http://127.0.0.1:18797/eggs/m1/ | grep -q '"alarms":1'
+[ ! -f "$TMP_DIR/n1/eggs/m1/alarm.txt" ]
+
 echo "migration integration ok"
