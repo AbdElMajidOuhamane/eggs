@@ -148,18 +148,23 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/zig
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('build.zig.zon') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.platform }}-zig-${{ hashFiles('build.zig.zon') }}
 
       - id: fetch_ff
         name: Try fetching latest Fairyfly binary
         env:
           FF_PLATFORM: ${{ matrix.version_platform }}
+          EXTRA: ${{ matrix.extra }}
         run: |
           USE_RELEASE=false
-          if sh scripts/fetch-ff.sh "$FF_PLATFORM" "$PWD/ff-${FF_PLATFORM}" >/dev/null; then
+          FF_ASSET="$FF_PLATFORM"
+          case "$EXTRA" in
+            *-Dio_uring=false*) FF_ASSET="${FF_PLATFORM}-epoll" ;;
+          esac
+          if sh scripts/fetch-ff.sh "$FF_ASSET" "$PWD/ff-${FF_PLATFORM}" >/dev/null; then
             USE_RELEASE=true
           else
-            echo "Latest ff release unavailable or older than v0.6.0; building ff from pinned commit ${FF_COMMIT}"
+            echo "Matching ff release (${FF_ASSET}) unavailable or older than v0.6.0; building ff from pinned commit ${FF_COMMIT}"
           fi
           echo "use_release=$USE_RELEASE" >> "$GITHUB_OUTPUT"
 
@@ -185,7 +190,7 @@ jobs:
         if: steps.fetch_ff.outputs.use_release != 'true'
         working-directory: ff-src
         run: |
-          zig build -Doptimize=ReleaseFast -Dstrip=true -Dtarget=${{ matrix.target }} -Dffi=false
+          zig build -Doptimize=ReleaseFast -Dstrip=true -Dtarget=${{ matrix.target }} -Dffi=false ${{ matrix.extra }}
           cp zig-out/bin/ff "$PWD/../ff-${{ matrix.version_platform }}"
           chmod +x "$PWD/../ff-${{ matrix.version_platform }}"
 
@@ -323,9 +328,10 @@ jobs:
     steps:
       - name: Alert on release failure
         run: |
-          [ -n "${{ secrets.SLACK_RELEASE_WEBHOOK }}" ] || { echo "no webhook configured, skipping"; exit 0; }
+          [ -n "$WEBHOOK" ] || { echo "no webhook configured, skipping"; exit 0; }
           curl -fsSL -X POST -H 'Content-type: application/json' \
             --data "{\"text\":\"Release $TAG failed: $URL\"}" \
-            "${{ secrets.SLACK_RELEASE_WEBHOOK }}"
+            "$WEBHOOK"
         env:
+          WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
