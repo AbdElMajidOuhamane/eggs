@@ -1,4 +1,4 @@
-.PHONY: build install uninstall fmt test ci fuzz fuzz-one fuzz-canary cov bench doctor
+.PHONY: build build-standalone build-standalone-local install install-standalone uninstall fmt test ci fuzz fuzz-one fuzz-canary cov bench doctor
 
 ZIGFLAGS ?=
 FUZZ ?= http
@@ -18,10 +18,22 @@ endif
 build:
 	zig build -Doptimize=ReleaseFast $(ZIGFLAGS)
 
+build-standalone:
+	@ff_bin="$$(sh scripts/fetch-ff.sh)"; \
+	zig build -Doptimize=ReleaseFast -Dembed-ff="$$ff_bin" $(ZIGFLAGS)
+
+build-standalone-local:
+	zig build -Doptimize=ReleaseFast -Dembed-ff=auto $(ZIGFLAGS)
+
 install: build
 	mkdir -p $(HOME)/.local/bin
 	cp zig-out/bin/eggs $(HOME)/.local/bin/eggs
 	@echo "Installed to ~/.local/bin/eggs"
+
+install-standalone: build-standalone
+	mkdir -p $(HOME)/.local/bin
+	cp zig-out/bin/eggs $(HOME)/.local/bin/eggs
+	@echo "Installed standalone eggs to ~/.local/bin/eggs"
 
 uninstall:
 	rm -f $(HOME)/.local/bin/eggs

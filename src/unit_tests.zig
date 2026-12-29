@@ -5,6 +5,7 @@ comptime {
     _ = @import("core/pool.zig");
     _ = @import("core/config.zig");
     _ = @import("core/ui.zig");
+    _ = @import("core/upgrade.zig");
     _ = @import("net/http.zig");
     _ = @import("net/upstream_pool.zig");
     _ = @import("net/ws_sse.zig");

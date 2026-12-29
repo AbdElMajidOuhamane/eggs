@@ -2,9 +2,11 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const eggcfg = @import("eggcfg");
 const config = @import("core/config.zig");
 const log = @import("core/log.zig");
 const ui = @import("core/ui.zig");
+const upgrade = @import("core/upgrade.zig");
 const xev = @import("xev");
 const server_mod = @import("net/server.zig");
 const runtime_assets = @import("lifecycle/runtime_assets.zig");
@@ -110,6 +112,167 @@ fn runDeploy(io: std.Io, args: []const []const u8) !void {
     }
 }
 
+fn failUpgrade(color: bool, comptime fmt: []const u8, args: anytype) noreturn {
+    const red = if (color) "\x1b[1;31m" else "";
+    const rst = if (color) "\x1b[0m" else "";
+    std.debug.print("{s}error:{s} " ++ fmt ++ "\n", .{ red, rst } ++ args);
+    std.process.exit(1);
+}
+
+fn downloadFile(io: std.Io, url: []const u8, dst_path: []const u8) !bool {
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "curl", "-fSL", "--connect-timeout", "10", "--max-time", "120", "-o", dst_path, url },
+        .stdin = .ignore,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    }) catch return error.CurlSpawnFailed;
+    var reaped = false;
+    defer if (!reaped) child.kill(io);
+    const term = try child.wait(io);
+    reaped = true;
+    return term == .exited and term.exited == 0;
+}
+
+fn runUpgrade(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    const color = ui.colorEnabled(ui.isStderrTty());
+    const green = if (color) "\x1b[32m" else "";
+    const dim = if (color) "\x1b[2m" else "";
+    const rst = if (color) "\x1b[0m" else "";
+
+    const env_pk: ?[]const u8 = if (std.c.getenv("EGGS_RELEASE_PUBKEY")) |p| std.mem.span(p) else null;
+    var bad_arg: ?[]const u8 = null;
+    const ua = upgrade.parseUpgradeArgs(args, env_pk, &bad_arg) catch |err| {
+        const msg = switch (err) {
+            error.UnknownFlag => "unknown flag",
+            error.MissingValue => "missing value for",
+            error.MissingPubkey => "--require-sig requires --pubkey <64-hex> or EGGS_RELEASE_PUBKEY",
+            error.TooManyArgs => "too many arguments",
+        };
+        if (bad_arg) |arg| {
+            std.debug.print("{s}error:{s} {s} '{s}'\n", .{ if (color) "\x1b[1;31m" else "", rst, msg, arg });
+        } else {
+            std.debug.print("{s}error:{s} {s}\n", .{ if (color) "\x1b[1;31m" else "", rst, msg });
+        }
+        std.debug.print("{s}hint:{s}  run 'eggs upgrade --help' to see available options\n", .{ dim, rst });
+        std.process.exit(1);
+    };
+    if (ua.show_help) {
+        std.debug.print(
+            "Usage: eggs upgrade [--check] [--require-sig] [--pubkey <64-hex>]\n\n" ++
+                "Options:\n" ++
+                "  --check               Check for updates without installing\n" ++
+                "  --require-sig         Require Ed25519 signature (sha256sums.txt.sig)\n" ++
+                "  --pubkey <64-hex>     Ed25519 public key (or set EGGS_RELEASE_PUBKEY)\n" ++
+                "  -h, --help            Show this help\n",
+            .{},
+        );
+        return;
+    }
+
+    const repo: []const u8 = if (std.c.getenv("EGGS_REPO")) |r| std.mem.span(r) else upgrade.DEFAULT_REPO;
+    if (!upgrade.isValidRepo(repo)) failUpgrade(color, "invalid EGGS_REPO value '{s}'", .{repo});
+
+    var api_buf: [upgrade.MAX_URL_BYTES]u8 = undefined;
+    const api_url = upgrade.formatApiUrl(repo, &api_buf) catch failUpgrade(color, "release API URL too long", .{});
+
+    const out = std.process.run(allocator, io, .{
+        .argv = &.{ "curl", "-fsSL", "--connect-timeout", "10", "--max-time", "30", api_url },
+    }) catch failUpgrade(color, "curl failed (is curl installed?)", .{});
+    defer allocator.free(out.stdout);
+    defer allocator.free(out.stderr);
+
+    if (out.term != .exited or out.term.exited != 0) {
+        if (std.mem.indexOf(u8, out.stderr, "404") != null) {
+            failUpgrade(color, "no releases published for {s}", .{repo});
+        }
+        const err_txt = std.mem.trim(u8, out.stderr, " \r\n\t");
+        if (err_txt.len > 0) failUpgrade(color, "{s}", .{err_txt});
+        failUpgrade(color, "failed to query latest release for {s}", .{repo});
+    }
+
+    const latest = upgrade.parseTagName(out.stdout) orelse failUpgrade(color, "no valid release tag found for {s}", .{repo});
+    const cur_v = upgrade.parseSemver(eggcfg.version) orelse failUpgrade(color, "current version '{s}' is not semver", .{eggcfg.version});
+    const lat_v = upgrade.parseSemver(latest) orelse failUpgrade(color, "latest version '{s}' is not semver", .{latest});
+
+    if (upgrade.compareSemver(cur_v, lat_v) != .lt) {
+        std.debug.print("{s}✓{s} eggs {s} is up to date\n", .{ green, rst, eggcfg.version });
+        return;
+    }
+
+    std.debug.print("update available: {s} → {s}\n", .{ eggcfg.version, latest });
+    if (ua.check_only) return;
+
+    var asset_buf: [64]u8 = undefined;
+    const asset = upgrade.formatAssetName(builtin.os.tag, builtin.cpu.arch, eggcfg.io_uring, &asset_buf) catch
+        failUpgrade(color, "unsupported platform: {s}-{s}", .{ @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) });
+
+    var bin_url_buf: [upgrade.MAX_URL_BYTES]u8 = undefined;
+    var sums_url_buf: [upgrade.MAX_URL_BYTES]u8 = undefined;
+    var sig_url_buf: [upgrade.MAX_URL_BYTES]u8 = undefined;
+    const urls = upgrade.formatDownloadUrls(repo, latest, asset, &bin_url_buf, &sums_url_buf, &sig_url_buf) catch
+        failUpgrade(color, "download URL too long", .{});
+
+    var self_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const self_path: ?[]const u8 = if (std.process.executablePath(io, &self_buf)) |n| self_buf[0..n] else |_| null;
+    const home_env: ?[]const u8 = if (std.c.getenv("HOME")) |h| std.mem.span(h) else null;
+
+    var dst_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+    const dst_path = upgrade.resolveInstallPath(self_path, home_env, &dst_buf) catch
+        failUpgrade(color, "could not determine install path (set HOME)", .{});
+
+    if (std.fs.path.dirname(dst_path)) |dir_path| {
+        if (dir_path.len > 0) {
+            std.Io.Dir.cwd().createDirPath(io, dir_path) catch |err|
+                failUpgrade(color, "could not create '{s}': {s}", .{ dir_path, @errorName(err) });
+        }
+    }
+
+    const pid = std.c.getpid();
+    var dl_path_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+    var sums_path_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+    var sig_path_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+    const dl_path = std.fmt.bufPrint(&dl_path_buf, "{s}.dl.{d}", .{ dst_path, pid }) catch failUpgrade(color, "install path too long", .{});
+    const sums_path = std.fmt.bufPrint(&sums_path_buf, "{s}.sums.{d}", .{ dst_path, pid }) catch failUpgrade(color, "install path too long", .{});
+    const sig_path = std.fmt.bufPrint(&sig_path_buf, "{s}.sig.{d}", .{ dst_path, pid }) catch failUpgrade(color, "install path too long", .{});
+    defer std.Io.Dir.cwd().deleteFile(io, dl_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, sums_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, sig_path) catch {};
+
+    const bin_ok = downloadFile(io, urls.binary, dl_path) catch failUpgrade(color, "cannot run curl", .{});
+    if (!bin_ok) failUpgrade(color, "download failed ({s})", .{urls.binary});
+
+    const sums_ok = downloadFile(io, urls.sums, sums_path) catch failUpgrade(color, "cannot run curl", .{});
+    if (!sums_ok) failUpgrade(color, "checksum manifest download failed ({s}) — refusing to install unverified", .{urls.sums});
+
+    const sums_bytes = std.Io.Dir.cwd().readFileAlloc(io, sums_path, allocator, .limited(upgrade.MAX_MANIFEST_BYTES)) catch
+        failUpgrade(color, "cannot read checksum manifest", .{});
+    defer allocator.free(sums_bytes);
+
+    var sig_bytes: ?[]u8 = null;
+    defer if (sig_bytes) |sb| allocator.free(sb);
+    if (ua.pubkey_hex != null) {
+        const sig_ok = downloadFile(io, urls.sig, sig_path) catch failUpgrade(color, "cannot run curl", .{});
+        if (!sig_ok) failUpgrade(color, "signature download failed ({s}) — refusing to install unverified", .{urls.sig});
+        sig_bytes = std.Io.Dir.cwd().readFileAlloc(io, sig_path, allocator, .limited(upgrade.MAX_SIG_BYTES)) catch
+            failUpgrade(color, "cannot read manifest signature", .{});
+    }
+
+    const bin_bytes = std.Io.Dir.cwd().readFileAlloc(io, dl_path, allocator, .limited(upgrade.MAX_BINARY_BYTES)) catch
+        failUpgrade(color, "cannot read downloaded binary", .{});
+    defer allocator.free(bin_bytes);
+
+    var got_hex: [64]u8 = undefined;
+    upgrade.installVerifiedBinary(io, dst_path, bin_bytes, sums_bytes, asset, sig_bytes, ua.pubkey_hex, &got_hex) catch |err| {
+        failUpgrade(color, "upgrade verification failed: {s}", .{@errorName(err)});
+    };
+
+    if (ua.pubkey_hex != null) {
+        std.debug.print("{s}✓{s} verified Ed25519 manifest signature\n", .{ green, rst });
+    }
+    std.debug.print("{s}✓{s} verified sha256 {s}\n", .{ green, rst, &got_hex });
+    std.debug.print("{s}✓{s} upgraded to {s} ({s}) at {s}\n", .{ green, rst, latest, asset, dst_path });
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.smp_allocator;
     const args = try init.minimal.args.toSlice(allocator);
@@ -117,6 +280,10 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len > 1 and std.mem.eql(u8, args[1], "deploy")) {
         try runDeploy(init.io, args[2..]);
+        return;
+    }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "upgrade")) {
+        try runUpgrade(allocator, init.io, args[2..]);
         return;
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "version")) {
@@ -141,7 +308,7 @@ pub fn main(init: std.process.Init) !void {
 
     var ff_bin_buf: [config.MAX_PATH_BYTES]u8 = @splat(0);
     var old_ff_ver: runtime_assets.FfVersion = .{ .major = 0, .minor = 0, .patch = 0 };
-    const resolved_ff = runtime_assets.resolveFfBin(init.io, cfg.ff_bin, cfg.ff_bin_explicit, &ff_bin_buf, &old_ff_ver) catch |err| {
+    const resolved_ff = runtime_assets.resolveFfBin(init.io, cfg.ff_bin, cfg.ff_bin_explicit, cfg.data_dir, &ff_bin_buf, &old_ff_ver) catch |err| {
         const display_path = if (err == error.FfVersionTooOld) blk: {
             const len = std.mem.indexOfScalar(u8, &ff_bin_buf, 0) orelse ff_bin_buf.len;
             break :blk if (len > 0) ff_bin_buf[0..len] else cfg.ff_bin;

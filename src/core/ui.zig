@@ -247,6 +247,7 @@ pub fn printUsage(color: bool) void {
             "{s}Usage:{s}\n" ++
             "  eggs [options]\n" ++
             "  eggs deploy --target <url> --app <name> --entry <path> [--token <secret>]\n" ++
+            "  eggs upgrade [--check] [--require-sig] [--pubkey <64-hex>]\n" ++
             "  eggs version\n\n" ++
             "{s}Server & Apps:{s}\n" ++
             "  --host <ip>               Bind address (default: 127.0.0.1)\n" ++
@@ -397,12 +398,23 @@ pub fn printFfResolveError(
     }
 }
 
-pub fn formatVersion(buf: []u8) []const u8 {
+pub fn formatVersionWithFlags(buf: []u8, has_embedded_ff: bool) []const u8 {
+    if (has_embedded_ff) {
+        return std.fmt.bufPrint(buf, "eggs {s} ({s}-{s}) +embedded-ff\n", .{
+            eggcfg.version,
+            @tagName(builtin.os.tag),
+            @tagName(builtin.cpu.arch),
+        }) catch "eggs\n";
+    }
     return std.fmt.bufPrint(buf, "eggs {s} ({s}-{s})\n", .{
         eggcfg.version,
         @tagName(builtin.os.tag),
         @tagName(builtin.cpu.arch),
     }) catch "eggs\n";
+}
+
+pub fn formatVersion(buf: []u8) []const u8 {
+    return formatVersionWithFlags(buf, eggcfg.has_embedded_ff);
 }
 
 pub fn printVersion(io: std.Io) void {
@@ -413,9 +425,18 @@ pub fn printVersion(io: std.Io) void {
 
 test "ui formatVersion" {
     var buf: [128]u8 = undefined;
-    const v = formatVersion(&buf);
-    try std.testing.expect(std.mem.startsWith(u8, v, "eggs " ++ eggcfg.version ++ " ("));
-    try std.testing.expect(std.mem.endsWith(u8, v, ")\n"));
+    const plain = formatVersionWithFlags(&buf, false);
+    try std.testing.expect(std.mem.startsWith(u8, plain, "eggs " ++ eggcfg.version ++ " ("));
+    try std.testing.expect(std.mem.endsWith(u8, plain, ")\n"));
+
+    var emb_buf: [128]u8 = undefined;
+    const emb = formatVersionWithFlags(&emb_buf, true);
+    try std.testing.expect(std.mem.startsWith(u8, emb, "eggs " ++ eggcfg.version ++ " ("));
+    try std.testing.expect(std.mem.endsWith(u8, emb, ") +embedded-ff\n"));
+
+    var cur_buf: [128]u8 = undefined;
+    var exp_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(formatVersionWithFlags(&exp_buf, eggcfg.has_embedded_ff), formatVersion(&cur_buf));
 }
 
 test "ui resolvePretty" {

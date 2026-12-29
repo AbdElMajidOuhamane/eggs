@@ -3,14 +3,18 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const eggcfg = @import("eggcfg");
 const config = @import("../core/config.zig");
 
 pub const EGG_BOOT_JS: []const u8 = @embedFile("egg_boot_js");
 pub const EGG_POOL_WORKER_JS: []const u8 = @embedFile("egg_pool_worker_js");
+pub const HAS_EMBEDDED_FF: bool = eggcfg.has_embedded_ff;
+pub const EMBEDDED_FF_BIN: []const u8 = @embedFile("embedded_ff_bin");
 
 comptime {
     assert(EGG_BOOT_JS.len > 0);
     assert(EGG_POOL_WORKER_JS.len > 0);
+    if (HAS_EMBEDDED_FF) assert(EMBEDDED_FF_BIN.len > 0);
 }
 
 const MAX_PATH_ENTRIES: usize = 256;
@@ -285,13 +289,118 @@ fn searchPathEnv(
     return null;
 }
 
-pub fn resolveFfBinWithEnv(
+fn formatEmbeddedFfName(bytes: []const u8, out: *[32]u8) []const u8 {
+    const hex_chars = "0123456789abcdef";
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+
+    const prefix = "ff-";
+    @memcpy(out[0..prefix.len], prefix);
+    var pos: usize = prefix.len;
+    for (digest[0..8]) |b| {
+        out[pos] = hex_chars[b >> 4];
+        out[pos + 1] = hex_chars[b & 0x0f];
+        pos += 2;
+    }
+    return out[0..pos];
+}
+
+fn writeExecutableAtomic(io: std.Io, dst_path: []const u8, bytes: []const u8) !void {
+    assert(dst_path.len > 0);
+    assert(bytes.len > 0);
+
+    var tmp_path_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrint(&tmp_path_buf, "{s}.tmp.{d}", .{ dst_path, std.c.getpid() });
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+
+    {
+        const tmp_file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+        defer tmp_file.close(io);
+        try tmp_file.writeStreamingAll(io, bytes);
+    }
+
+    if (tmp_path.len >= config.MAX_PATH_BYTES) return error.PathTooLong;
+    var z_buf: [config.MAX_PATH_BYTES + 1]u8 = undefined;
+    @memcpy(z_buf[0..tmp_path.len], tmp_path);
+    z_buf[tmp_path.len] = 0;
+    if (std.c.chmod(@ptrCast(&z_buf), 0o755) != 0) return error.ChmodFailed;
+
+    try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), dst_path, io);
+}
+
+fn materializeEmbeddedFfInDir(
+    io: std.Io,
+    dir: []const u8,
+    filename: []const u8,
+    bytes: []const u8,
+    out: *[config.MAX_PATH_BYTES]u8,
+) ![]const u8 {
+    assert(dir.len > 0);
+    assert(filename.len > 0);
+    assert(bytes.len > 0);
+
+    const trimmed_dir = if (dir.len > 1 and dir[dir.len - 1] == '/') dir[0 .. dir.len - 1] else dir;
+    const dst_path = try std.fmt.bufPrint(out, "{s}/{s}", .{ trimmed_dir, filename });
+
+    if (std.Io.Dir.cwd().statFile(io, dst_path, .{})) |st| {
+        if (st.kind == .file and st.size == bytes.len and isExecutableFile(io, dst_path)) {
+            return dst_path;
+        }
+    } else |_| {}
+
+    try std.Io.Dir.cwd().createDirPath(io, trimmed_dir);
+    try writeExecutableAtomic(io, dst_path, bytes);
+    return dst_path;
+}
+
+pub fn materializeEmbeddedFfBytes(
+    io: std.Io,
+    bytes: []const u8,
+    home_env: ?[]const u8,
+    data_dir: ?[]const u8,
+    out: *[config.MAX_PATH_BYTES]u8,
+) ?[]const u8 {
+    if (bytes.len == 0) return null;
+
+    var name_buf: [32]u8 = undefined;
+    const filename = formatEmbeddedFfName(bytes, &name_buf);
+
+    if (home_env) |home| {
+        if (home.len > 0) {
+            const trimmed = if (home.len > 1 and home[home.len - 1] == '/') home[0 .. home.len - 1] else home;
+            var cache_dir_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+            if (std.fmt.bufPrint(&cache_dir_buf, "{s}/.cache/eggs", .{trimmed})) |cache_dir| {
+                if (materializeEmbeddedFfInDir(io, cache_dir, filename, bytes, out)) |path| {
+                    return path;
+                } else |_| {}
+            } else |_| {}
+        }
+    }
+
+    if (data_dir) |d| {
+        if (d.len > 0) {
+            const trimmed = if (d.len > 1 and d[d.len - 1] == '/') d[0 .. d.len - 1] else d;
+            var runtime_dir_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+            if (std.fmt.bufPrint(&runtime_dir_buf, "{s}/.runtime", .{trimmed})) |runtime_dir| {
+                if (materializeEmbeddedFfInDir(io, runtime_dir, filename, bytes, out)) |path| {
+                    return path;
+                } else |_| {}
+            } else |_| {}
+        }
+    }
+
+    return null;
+}
+
+pub fn resolveFfBinWithEmbedded(
     io: std.Io,
     cfg_ff_bin: []const u8,
     explicit: bool,
     path_env: ?[]const u8,
     home_env: ?[]const u8,
     self_dir: ?[]const u8,
+    data_dir: ?[]const u8,
+    embedded_bytes: []const u8,
     out: *[config.MAX_PATH_BYTES]u8,
     out_too_old: ?*FfVersion,
 ) ResolveFfError!ResolvedFf {
@@ -329,13 +438,34 @@ pub fn resolveFfBinWithEnv(
             } else |_| {}
         }
     }
+
+    if (embedded_bytes.len > 0) {
+        var emb_path_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+        if (materializeEmbeddedFfBytes(io, embedded_bytes, home_env, data_dir, &emb_path_buf)) |emb_path| {
+            if (probeCandidate(io, emb_path, &state, out)) |found| return found;
+        }
+    }
     return state.finishError(false, out, out_too_old);
+}
+
+pub fn resolveFfBinWithEnv(
+    io: std.Io,
+    cfg_ff_bin: []const u8,
+    explicit: bool,
+    path_env: ?[]const u8,
+    home_env: ?[]const u8,
+    self_dir: ?[]const u8,
+    out: *[config.MAX_PATH_BYTES]u8,
+    out_too_old: ?*FfVersion,
+) ResolveFfError!ResolvedFf {
+    return resolveFfBinWithEmbedded(io, cfg_ff_bin, explicit, path_env, home_env, self_dir, null, "", out, out_too_old);
 }
 
 pub fn resolveFfBin(
     io: std.Io,
     cfg_ff_bin: []const u8,
     explicit: bool,
+    data_dir: []const u8,
     out: *[config.MAX_PATH_BYTES]u8,
     out_too_old: ?*FfVersion,
 ) ResolveFfError!ResolvedFf {
@@ -350,7 +480,19 @@ pub fn resolveFfBin(
     else |_|
         null;
 
-    return resolveFfBinWithEnv(io, cfg_ff_bin, explicit, path_env, home_env, self_dir, out, out_too_old);
+    const embedded_bytes: []const u8 = if (HAS_EMBEDDED_FF) EMBEDDED_FF_BIN else "";
+    return resolveFfBinWithEmbedded(
+        io,
+        cfg_ff_bin,
+        explicit,
+        path_env,
+        home_env,
+        self_dir,
+        data_dir,
+        embedded_bytes,
+        out,
+        out_too_old,
+    );
 }
 
 fn writeFileAtomic(io: std.Io, dst_path: []const u8, bytes: []const u8) !void {
@@ -562,5 +704,115 @@ test "resolveFfBinWithEnv verifies ff --version and skips bad candidates" {
     try std.testing.expectError(
         error.FfNotFairyfly,
         resolveFfBinWithEnv(io, "ff", true, root ++ "/path_other", root ++ "/home", root ++ "/sibling", &out, &old_ver),
+    );
+}
+
+test "materializeEmbeddedFfBytes and resolveFfBinWithEmbedded" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const root = "/tmp/eggs-ff-embed-test";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/old_path");
+    const script_old = "#!/bin/sh\necho 'ff 0.5.0 (test)'\n";
+    try createTestScript(io, root ++ "/old_path/ff", script_old, 0o755);
+
+    const embedded_ok = "#!/bin/sh\necho 'ff 0.6.0 (embedded-test)'\n";
+    const embedded_bad = "#!/bin/sh\necho 'not fairyfly'\n";
+
+    var out: [config.MAX_PATH_BYTES]u8 = undefined;
+    var emb_out: [config.MAX_PATH_BYTES]u8 = undefined;
+    var old_ver: FfVersion = .{ .major = 0, .minor = 0, .patch = 0 };
+
+    // 1. No host ff -> materializes into $HOME/.cache/eggs/ff-<16hex> with 0755.
+    const r1 = try resolveFfBinWithEmbedded(
+        io,
+        "ff",
+        false,
+        "",
+        root ++ "/home",
+        null,
+        root ++ "/data",
+        embedded_ok,
+        &out,
+        &old_ver,
+    );
+    try std.testing.expect(std.mem.startsWith(u8, r1.path, root ++ "/home/.cache/eggs/ff-"));
+    try std.testing.expectEqual(@as(usize, (root ++ "/home/.cache/eggs/ff-").len + 16), r1.path.len);
+    try std.testing.expectEqual(FfVersion{ .major = 0, .minor = 6, .patch = 0 }, r1.version);
+    try std.testing.expect(isExecutableFile(io, r1.path));
+
+    var first_path_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+    @memcpy(first_path_buf[0..r1.path.len], r1.path);
+    const first_path = first_path_buf[0..r1.path.len];
+
+    // 2. Second call idempotently reuses the materialized file.
+    const r2 = try resolveFfBinWithEmbedded(
+        io,
+        "ff",
+        false,
+        "",
+        root ++ "/home",
+        null,
+        root ++ "/data",
+        embedded_ok,
+        &out,
+        &old_ver,
+    );
+    try std.testing.expectEqualStrings(first_path, r2.path);
+    try std.testing.expect(isExecutableFile(io, r2.path));
+
+    // 3. No HOME -> falls back to <data_dir>/.runtime/ff-<16hex>.
+    const fb = materializeEmbeddedFfBytes(io, embedded_ok, null, root ++ "/data/", &emb_out) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.startsWith(u8, fb, root ++ "/data/.runtime/ff-"));
+    try std.testing.expect(isExecutableFile(io, fb));
+
+    // 4. Outdated host ff skips to embedded ff.
+    const r_skip = try resolveFfBinWithEmbedded(
+        io,
+        "ff",
+        false,
+        root ++ "/old_path",
+        root ++ "/home/",
+        null,
+        root ++ "/data",
+        embedded_ok,
+        &out,
+        &old_ver,
+    );
+    try std.testing.expectEqualStrings(first_path, r_skip.path);
+
+    // 5. Explicit missing path does NOT fall back to embedded ff.
+    try std.testing.expectError(
+        error.FfNotFound,
+        resolveFfBinWithEmbedded(
+            io,
+            root ++ "/missing/ff",
+            true,
+            "",
+            root ++ "/home",
+            null,
+            root ++ "/data",
+            embedded_ok,
+            &out,
+            &old_ver,
+        ),
+    );
+
+    // 6. Empty embedded bytes returns FfNotFound (and materialize returns null).
+    try std.testing.expectEqual(@as(?[]const u8, null), materializeEmbeddedFfBytes(io, "", root ++ "/home", root ++ "/data", &emb_out));
+    try std.testing.expectEqual(@as(?[]const u8, null), materializeEmbeddedFfBytes(io, embedded_ok, null, null, &emb_out));
+    try std.testing.expectError(
+        error.FfNotFound,
+        resolveFfBinWithEmbedded(io, "ff", false, "", root ++ "/home", null, root ++ "/data", "", &out, &old_ver),
+    );
+
+    // 7. Invalid (non-Fairyfly) embedded script fails probe cleanly.
+    try std.testing.expectError(
+        error.FfNotFound,
+        resolveFfBinWithEmbedded(io, "ff", false, "", root ++ "/home_bad", null, root ++ "/data_bad", embedded_bad, &out, &old_ver),
     );
 }
