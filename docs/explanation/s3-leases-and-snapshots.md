@@ -100,7 +100,7 @@ When S3 is enabled, control-API alarm operations and discovery span nodes:
 - After hatch completion, if no local `pending_alarm` exists, the daemon calls `pullRemoteAlarm` and upserts a found `fire_at_ms` into `AlarmTable`.
 - Every `--alarm-scan-ms` (default 5000 ms), `sweepRemoteAlarms` sends `GET /<bucket>?list-type=2&prefix=eggs%2F` (ListObjectsV2), parses up to 32 `<Key>` entries of the exact form `eggs/<app>/<id>/alarm.json` with valid names, skips apps not registered locally, skips Eggs already resident or already in `AlarmTable`, and pulls `alarm.json` into the table. This allows another node to discover and fire a crashed node's alarm without an HTTP request first arriving.
 
-Local `ctx.setAlarm()` still writes only `<egg_dir>/alarm.txt`; it is not immediately uploaded to S3 (the remote object is written by the control API). See [Alarm Lifecycle](alarm-lifecycle.md) for sweep timing and delivery guarantees.
+When S3 is enabled, `alarm.json` is the single durable source of truth across nodes — `ctx.setAlarm()` writes `<egg_dir>/alarm.txt` as a local handoff that the 100 ms warm sweep, hibernation reap, and migration replicate to S3 `alarm.json` and delete locally, while control-API `POST /_eggs/.../alarm` skips writing local `alarm.txt`. S3 cold hatches (and `.owned_by_peer` redirects) delete any stale local `alarm.txt` so an alarm already fired by another node cannot double-fire after migration. S3 response parsing also decodes `Transfer-Encoding: chunked` (up to `65,536` chunks / `32 MB`) and enforces a `128`-header cap (`MAX_S3_HEADERS`) for real Cloudflare R2 and AWS S3 compatibility. See [Alarm Lifecycle](alarm-lifecycle.md) for sweep timing and delivery guarantees.
 
 ## Live Migration Endpoint
 

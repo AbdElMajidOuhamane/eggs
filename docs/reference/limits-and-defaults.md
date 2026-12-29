@@ -132,6 +132,8 @@ Only `egg.db` is uploaded as a snapshot; SQLite `-wal` and `-shm` sidecar files 
 | `MAX_SCANNED_ALARMS` (`s3_worker.zig`) | `32` | Maximum remote `alarm.json` entries returned per periodic `ListObjectsV2` scan |
 | `MAX_DNS_HOST_LEN` (`s3.zig`) | `253` | Maximum hostname length accepted by `resolveHostPort` |
 | `MAX_DNS_RESULTS` (`s3.zig`) | `32` | Maximum `addrinfo` entries inspected per DNS lookup |
+| `MAX_S3_HEADERS` (`s3.zig`) | `128` | Maximum HTTP response headers accepted from S3/R2 |
+| `MAX_CHUNKS` (`s3.zig`) | `65536` | Maximum chunks accepted when decoding `Transfer-Encoding: chunked` S3/R2 responses |
 | `MAX_WAL_FRAMES` | `4096` | Maximum SQLite WAL frames inspected per WAL parse/delta |
 | `MAX_ETAG_LEN` | `128` | Maximum stored S3 ETag length; ETag values must be non-empty non-space printable ASCII (`0x21`–`0x7e`) or they are ignored/rejected as invalid conditional headers |
 | Path segment cap (`http.zig`) | `256` | Maximum `/`-separated path segments accepted in a request target (request validation) |
