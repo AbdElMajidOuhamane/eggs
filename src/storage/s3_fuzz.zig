@@ -10,7 +10,7 @@ const s3_worker = @import("s3_worker.zig");
 pub const events_smoke: usize = 20_000;
 pub const events_default: ?usize = null;
 
-const Op = enum { endpoint, host_port, lease_json, sigv4, list_alarm_xml, worker_queue };
+const Op = enum { endpoint, host_port, lease_json, sigv4, list_alarm_xml, worker_queue, chunked_body };
 
 const endpoints = [_][]const u8{
     "http://127.0.0.1:9000",
@@ -47,11 +47,10 @@ const lease_jsons = [_][]const u8{
 };
 
 pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
-    _ = gpa;
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
-    const enabled = fuzz.swarmTake(rand, 6);
-    comptime assert(6 == @typeInfo(Op).@"enum".field_names.len);
+    const enabled = fuzz.swarmTake(rand, 7);
+    comptime assert(7 == @typeInfo(Op).@"enum".field_names.len);
 
     var buf: [512]u8 = undefined;
     var sig_out1: [1024]u8 = undefined;
@@ -76,6 +75,68 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
             .sigv4 => try fuzzSigV4(rand, &sig_out1, &sig_out2),
             .list_alarm_xml => try fuzzListAlarmXml(rand, &buf),
             .worker_queue => try fuzzWorkerQueue(rand, &rq, &model, &m_head, &m_tail, &m_len, &next_val),
+            .chunked_body => try fuzzChunkedBody(gpa, rand, &buf),
+        }
+    }
+}
+
+fn fuzzChunkedBody(gpa: std.mem.Allocator, rand: std.Random, buf: *[512]u8) !void {
+    const chunk_samples = [_][]const u8{
+        "5\r\nhello\r\n0\r\n\r\n",
+        "3;a=1\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n",
+        "0\r\n\r\n",
+        "2\r\nok\r\n0\r\nTrailer: v\r\n\r\n",
+        "5\r\nshort",
+        "zz\r\nbad\r\n0\r\n\r\n",
+        "",
+    };
+    const resp_samples = [_][]const u8{
+        "HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nabc",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi",
+        "",
+    };
+
+    const chunk_raw = if (rand.boolean())
+        fuzz.pick(rand, []const u8, &chunk_samples)
+    else
+        fuzz.randomSlice(rand, buf);
+
+    const c1 = s3.decodeChunkedBody(gpa, chunk_raw);
+    const c2 = s3.decodeChunkedBody(gpa, chunk_raw);
+    if (c1) |b1| {
+        defer gpa.free(b1);
+        const b2 = c2 catch return error.ChunkedNotDeterministic;
+        defer gpa.free(b2);
+        if (!std.mem.eql(u8, b1, b2)) return error.ChunkedNotDeterministic;
+    } else |e1| {
+        if (c2) |b2| {
+            gpa.free(b2);
+            return error.ChunkedNotDeterministic;
+        } else |e2| {
+            if (e1 != e2) return error.ChunkedNotDeterministic;
+        }
+    }
+
+    const resp_raw = if (rand.boolean())
+        fuzz.pick(rand, []const u8, &resp_samples)
+    else
+        fuzz.randomSlice(rand, buf);
+
+    const r1 = s3.parseS3Response(gpa, resp_raw);
+    const r2 = s3.parseS3Response(gpa, resp_raw);
+    if (r1) |p1| {
+        defer gpa.free(p1.body);
+        const p2 = r2 catch return error.RespNotDeterministic;
+        defer gpa.free(p2.body);
+        if (p1.status != p2.status or !std.mem.eql(u8, p1.body, p2.body)) return error.RespNotDeterministic;
+    } else |e1| {
+        if (r2) |p2| {
+            gpa.free(p2.body);
+            return error.RespNotDeterministic;
+        } else |e2| {
+            if (e1 != e2) return error.RespNotDeterministic;
         }
     }
 }

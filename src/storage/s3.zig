@@ -554,11 +554,19 @@ fn buildS3RequestHead(
     }
 
     var pos: usize = 0;
-    const l1 = try std.fmt.bufPrint(
-        out[pos..],
-        "{s} {s} HTTP/1.1\r\nHost: {s}\r\nContent-Length: {d}\r\nx-amz-date: {s}\r\nx-amz-content-sha256: {s}\r\nConnection: close\r\n",
-        .{ method, path, host_hdr, body.len, &amz_date, &payload_hash_hex },
-    );
+    const include_cl = body.len > 0 or std.mem.eql(u8, method, "PUT");
+    const l1 = if (include_cl)
+        try std.fmt.bufPrint(
+            out[pos..],
+            "{s} {s} HTTP/1.1\r\nHost: {s}\r\nContent-Length: {d}\r\nx-amz-date: {s}\r\nx-amz-content-sha256: {s}\r\nConnection: close\r\n",
+            .{ method, path, host_hdr, body.len, &amz_date, &payload_hash_hex },
+        )
+    else
+        try std.fmt.bufPrint(
+            out[pos..],
+            "{s} {s} HTTP/1.1\r\nHost: {s}\r\nx-amz-date: {s}\r\nx-amz-content-sha256: {s}\r\nConnection: close\r\n",
+            .{ method, path, host_hdr, &amz_date, &payload_hash_hex },
+        );
     pos += l1.len;
     if (if_match) |em| {
         if (!isValidEtag(em)) return StorageError.HttpError;
@@ -626,7 +634,56 @@ fn readS3Tls(
     }
 }
 
-fn parseS3Response(allocator: std.mem.Allocator, raw: []const u8) !S3Response {
+pub fn decodeChunkedBody(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const MAX_CHUNKS: usize = 65_536;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var chunks: usize = 0;
+    var pos: usize = 0;
+    while (chunks < MAX_CHUNKS) : (chunks += 1) {
+        assert(pos <= raw.len);
+        const crlf = std.mem.indexOf(u8, raw[pos..], "\r\n") orelse return StorageError.HttpError;
+        const size_line = raw[pos .. pos + crlf];
+        const semi = std.mem.indexOfScalar(u8, size_line, ';');
+        const size_raw = if (semi) |s| size_line[0..s] else size_line;
+        const size_str = std.mem.trim(u8, size_raw, " \t");
+        if (size_str.len == 0 or size_str.len > 16) return StorageError.HttpError;
+        for (size_str) |c| {
+            if (!std.ascii.isHex(c)) return StorageError.HttpError;
+        }
+        const chunk_size = std.fmt.parseInt(usize, size_str, 16) catch return StorageError.HttpError;
+        pos += crlf + 2;
+
+        if (chunk_size == 0) {
+            if (pos + 2 <= raw.len and std.mem.eql(u8, raw[pos .. pos + 2], "\r\n")) {
+                if (pos + 2 != raw.len) return StorageError.HttpError;
+                assert(chunks < MAX_CHUNKS);
+                assert(out.items.len <= config.MAX_SNAPSHOT_BYTES);
+                return out.toOwnedSlice(allocator);
+            }
+            const trailer_end = std.mem.indexOf(u8, raw[pos..], "\r\n\r\n") orelse return StorageError.HttpError;
+            if (pos + trailer_end + 4 != raw.len) return StorageError.HttpError;
+            assert(chunks < MAX_CHUNKS);
+            assert(out.items.len <= config.MAX_SNAPSHOT_BYTES);
+            return out.toOwnedSlice(allocator);
+        }
+
+        if (chunk_size > config.MAX_SNAPSHOT_BYTES or out.items.len > config.MAX_SNAPSHOT_BYTES - chunk_size) {
+            return StorageError.ResponseTooLarge;
+        }
+        if (raw.len - pos < chunk_size + 2) return StorageError.HttpError;
+        if (!std.mem.eql(u8, raw[pos + chunk_size .. pos + chunk_size + 2], "\r\n")) {
+            return StorageError.HttpError;
+        }
+        try out.appendSlice(allocator, raw[pos .. pos + chunk_size]);
+        pos += chunk_size + 2;
+    }
+    return StorageError.HttpError;
+}
+
+pub fn parseS3Response(allocator: std.mem.Allocator, raw: []const u8) !S3Response {
+    const MAX_S3_HEADERS: usize = 128;
     const sep = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return StorageError.HttpError;
     const head = raw[0..sep];
     const raw_body = raw[sep + 4 ..];
@@ -640,8 +697,10 @@ fn parseS3Response(allocator: std.mem.Allocator, raw: []const u8) !S3Response {
 
     var out: S3Response = .{ .status = status, .etag = undefined, .etag_len = 0, .body = &.{} };
     var expected_cl: ?usize = null;
+    var is_chunked: bool = false;
     var hpos: usize = if (line_end < head.len) line_end + 2 else head.len;
-    while (hpos < head.len) {
+    var hdr_count: usize = 0;
+    while (hpos < head.len and hdr_count < MAX_S3_HEADERS) : (hdr_count += 1) {
         const next_rel = std.mem.indexOf(u8, head[hpos..], "\r\n");
         const line = if (next_rel) |rel| head[hpos .. hpos + rel] else head[hpos..];
         hpos += if (next_rel) |rel| rel + 2 else head.len - hpos;
@@ -656,13 +715,26 @@ fn parseS3Response(allocator: std.mem.Allocator, raw: []const u8) !S3Response {
         } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             expected_cl = std.fmt.parseInt(usize, value, 10) catch return StorageError.HttpError;
         } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            return StorageError.HttpError;
+            if (std.ascii.eqlIgnoreCase(value, "chunked")) {
+                is_chunked = true;
+            } else {
+                return StorageError.HttpError;
+            }
         }
     }
-    if (expected_cl) |cl| {
-        if (raw_body.len != cl) return StorageError.HttpError;
+    if (hpos < head.len) return StorageError.HttpError;
+    assert(hdr_count <= MAX_S3_HEADERS);
+    if (is_chunked and expected_cl != null) return StorageError.HttpError;
+    if (is_chunked) {
+        out.body = try decodeChunkedBody(allocator, raw_body);
+    } else {
+        if (expected_cl) |cl| {
+            if (raw_body.len != cl) return StorageError.HttpError;
+        }
+        out.body = try allocator.dupe(u8, raw_body);
     }
-    out.body = try allocator.dupe(u8, raw_body);
+    assert(out.etag_len <= MAX_ETAG_LEN);
+    assert(out.body.len <= config.MAX_SNAPSHOT_BYTES or !is_chunked);
     return out;
 }
 
@@ -1275,4 +1347,81 @@ test "s3 resolveHostPort parses IPs and resolves hostnames" {
     try std.testing.expectError(error.InvalidEndpoint, resolveHostPort("localhost", 0));
     const overlong_host: [MAX_DNS_HOST_LEN + 1]u8 = @splat('a');
     try std.testing.expectError(error.InvalidEndpoint, resolveHostPort(&overlong_host, 80));
+}
+
+test "decodeChunkedBody and parseS3Response chunked transfer encoding" {
+    const alloc = std.testing.allocator;
+
+    const single = try decodeChunkedBody(alloc, "5\r\nhello\r\n0\r\n\r\n");
+    defer alloc.free(single);
+    try std.testing.expectEqualStrings("hello", single);
+
+    const multi = try decodeChunkedBody(alloc, "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    defer alloc.free(multi);
+    try std.testing.expectEqualStrings("hello world", multi);
+
+    const empty = try decodeChunkedBody(alloc, "0\r\n\r\n");
+    defer alloc.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+
+    const trailers = try decodeChunkedBody(alloc, "3\r\nabc\r\n0\r\nX-Checksum: abc\r\n\r\n");
+    defer alloc.free(trailers);
+    try std.testing.expectEqualStrings("abc", trailers);
+
+    try std.testing.expectError(StorageError.HttpError, decodeChunkedBody(alloc, ""));
+    try std.testing.expectError(StorageError.HttpError, decodeChunkedBody(alloc, "zz\r\nhi\r\n0\r\n\r\n"));
+    try std.testing.expectError(StorageError.HttpError, decodeChunkedBody(alloc, "5\r\nhello"));
+    try std.testing.expectError(StorageError.HttpError, decodeChunkedBody(alloc, "5\r\nhellox\r\n0\r\n\r\n"));
+    try std.testing.expectError(StorageError.HttpError, decodeChunkedBody(alloc, "2\r\nhi\r\n0\r\n\r\nextra"));
+
+    const resp404_xml =
+        "HTTP/1.1 404 Not Found\r\n" ++
+        "Transfer-Encoding: chunked\r\n" ++
+        "Content-Type: application/xml\r\n\r\n" ++
+        "1d\r\n<Error><Code>NoSuchKey</Code>\r\n" ++
+        "8\r\n</Error>\r\n0\r\n\r\n";
+    const r404 = try parseS3Response(alloc, resp404_xml);
+    defer alloc.free(r404.body);
+    try std.testing.expectEqual(@as(u16, 404), r404.status);
+    try std.testing.expectEqualStrings("<Error><Code>NoSuchKey</Code></Error>", r404.body);
+
+    const list_body = "<ListBucketResult><Contents><Key>eggs/default/a/alarm.json</Key></Contents></ListBucketResult>";
+    var list_resp_buf: [512]u8 = undefined;
+    const list_resp = try std.fmt.bufPrint(
+        &list_resp_buf,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{x}\r\n{s}\r\n0\r\n\r\n",
+        .{ list_body.len, list_body },
+    );
+    const rlist = try parseS3Response(alloc, list_resp);
+    defer alloc.free(rlist.body);
+    try std.testing.expectEqual(@as(u16, 200), rlist.status);
+    try std.testing.expectEqualStrings(list_body, rlist.body);
+
+    try std.testing.expectError(
+        StorageError.HttpError,
+        parseS3Response(alloc, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+    );
+    try std.testing.expectError(
+        StorageError.HttpError,
+        parseS3Response(alloc, "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello"),
+    );
+
+    var head_buf: [1024]u8 = undefined;
+    const cfg: config.Config = .{ .s3_endpoint = "http://127.0.0.1:9000", .s3_bucket = "b" };
+    const ep = try parseEndpoint(cfg.s3_endpoint.?);
+    const get_len = try buildS3RequestHead(&head_buf, cfg, ep, "GET", "/b/k", "", null, null);
+    try std.testing.expect(std.mem.indexOf(u8, head_buf[0..get_len], "Content-Length:") == null);
+    const put_len = try buildS3RequestHead(&head_buf, cfg, ep, "PUT", "/b/k", "", null, null);
+    try std.testing.expect(std.mem.indexOf(u8, head_buf[0..put_len], "Content-Length: 0\r\n") != null);
+
+    var many_hdrs: std.ArrayList(u8) = .empty;
+    defer many_hdrs.deinit(alloc);
+    try many_hdrs.appendSlice(alloc, "HTTP/1.1 200 OK\r\n");
+    for (0..129) |i| {
+        var line_buf: [32]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "X-H{d}: v\r\n", .{i});
+        try many_hdrs.appendSlice(alloc, line);
+    }
+    try many_hdrs.appendSlice(alloc, "\r\n");
+    try std.testing.expectError(StorageError.HttpError, parseS3Response(alloc, many_hdrs.items));
 }
