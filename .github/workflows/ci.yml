@@ -74,7 +74,7 @@ jobs:
           USE_RELEASE=false
           if curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/ff/main/install.sh | sh; then
             FF_BIN="$HOME/.local/bin/ff"
-            VERSION="$("$FF_BIN" --version | awk '{print $2}')"
+            VERSION="$("$FF_BIN" --version 2>&1 | awk '{print $2}')"
             echo "GitHub install.sh installed ff $VERSION"
             if awk -v v="$VERSION" 'BEGIN { split(v, p, "."); if (p[1] > 0 || (p[1] == 0 && p[2] >= 6)) exit 0; exit 1 }'; then
               USE_RELEASE=true
@@ -121,7 +121,7 @@ jobs:
           fi
           chmod +x ff-bin/ff
           ./ff-bin/ff --version
-          VERSION="$(./ff-bin/ff --version | awk '{print $2}')"
+          VERSION="$(./ff-bin/ff --version 2>&1 | awk '{print $2}')"
           if ! awk -v v="$VERSION" 'BEGIN { split(v, p, "."); if (p[1] > 0 || (p[1] == 0 && p[2] >= 6)) exit 0; exit 1 }'; then
             echo "::error::expected ff >= 0.6.0, got '$VERSION'"
             exit 1
