@@ -1,0 +1,76 @@
+# Release (validate) — confirm published artifacts stay healthy.
+#
+# Runs after every Release, on a 6h schedule (catches bitrot from systems we
+# don't control), and manually. Gracefully skips if no release exists yet.
+name: "Release (validate)"
+
+permissions: {}
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Release"]
+    types:
+      - completed
+  schedule:
+    # Every six hours.
+    - cron: "0 */6 * * *"
+
+# Never validate while a release is publishing.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    # Skip when triggered by a failed release run.
+    if: ${{ !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'failure') }}
+    steps:
+      - name: Check release assets
+        run: |
+          TAG="$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          if [ -z "$TAG" ]; then
+            echo "no published release yet, skipping validation"
+            exit 0
+          fi
+          echo "latest release: $TAG"
+          for asset in \
+            eggs-linux-x86_64 \
+            eggs-linux-aarch64 \
+            eggs-linux-x86_64-epoll \
+            eggs-linux-aarch64-epoll \
+            eggs-macos-aarch64 \
+            eggs-macos-x86_64 \
+            eggs-linux-x86_64.tar.gz \
+            eggs-linux-aarch64.tar.gz \
+            eggs-linux-x86_64-epoll.tar.gz \
+            eggs-linux-aarch64-epoll.tar.gz \
+            eggs-macos-aarch64.tar.gz \
+            eggs-macos-x86_64.tar.gz \
+            sha256sums.txt; do
+            url="https://github.com/${{ github.repository }}/releases/download/$TAG/$asset"
+            curl -fSL -o /dev/null "$url" && echo "OK $asset"
+          done
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify latest Linux binary
+        run: |
+          TAG="$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          if [ -z "$TAG" ]; then
+            exit 0
+          fi
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          BASE="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          curl -fSL -o "$TMP_DIR/eggs-linux-x86_64" "$BASE/eggs-linux-x86_64"
+          curl -fSL -o "$TMP_DIR/sha256sums.txt" "$BASE/sha256sums.txt"
+          (cd "$TMP_DIR" && grep '  eggs-linux-x86_64$' sha256sums.txt | sha256sum -c -)
+          chmod +x "$TMP_DIR/eggs-linux-x86_64"
+          "$TMP_DIR/eggs-linux-x86_64" --version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
