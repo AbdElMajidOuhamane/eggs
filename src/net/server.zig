@@ -17,6 +17,7 @@ const worker_pool_mod = @import("../lifecycle/worker_pool.zig");
 const lease = @import("../storage/lease.zig");
 const alarm_mod = @import("../lifecycle/alarm.zig");
 const storage = @import("../storage/s3.zig");
+const s3_worker_mod = @import("../storage/s3_worker.zig");
 const wal = @import("../storage/wal.zig");
 const ws_sse = @import("ws_sse.zig");
 const migration = @import("migration.zig");
@@ -56,6 +57,8 @@ pub const Conn = struct {
     client_open: bool = false,
     upstream_open: bool = false,
     upstream_reused: bool = false,
+    is_peer_forward: bool = false,
+    peer_addr: std.Io.net.IpAddress = undefined,
     egg_idx: u16 = NO_EGG,
     egg_gen: u64 = 0,
     egg_counted: bool = false,
@@ -117,6 +120,16 @@ pub const Server = struct {
 
     eggs: egg_table.EggTable = undefined,
     upstream_pool: upstream_pool_mod.UpstreamPool = .{},
+    peer_pool: upstream_pool_mod.PeerPool = .{},
+    s3_worker: s3_worker_mod.S3WorkerPool = .{},
+    s3_wake: xev.Async = undefined,
+    s3_wake_comp: xev.Completion = .{},
+    s3_wake_armed: bool = false,
+    s3_hatch_in_flight: [config.MAX_EGGS]bool = @splat(false),
+    s3_renew_in_flight: [config.MAX_EGGS]bool = @splat(false),
+    s3_backup_in_flight: [config.MAX_EGGS]bool = @splat(false),
+    s3_hibernate_in_flight: [config.MAX_EGGS]bool = @splat(false),
+    s3_alarm_scan_in_flight: bool = false,
     zygotes: zygote_mod.ZygotePool = .{},
     workers: worker_pool_mod.WorkerPool = .{},
     alarms: alarm_mod.AlarmTable = undefined,
@@ -180,6 +193,14 @@ pub const Server = struct {
 
         self.eggs.init();
         self.upstream_pool.init();
+        self.peer_pool.init();
+        self.s3_worker.init();
+        self.s3_wake_armed = false;
+        self.s3_hatch_in_flight = @splat(false);
+        self.s3_renew_in_flight = @splat(false);
+        self.s3_backup_in_flight = @splat(false);
+        self.s3_hibernate_in_flight = @splat(false);
+        self.s3_alarm_scan_in_flight = false;
         self.zygotes.init();
         self.workers.init();
         self.alarms.init();
@@ -206,6 +227,7 @@ pub const Server = struct {
 
         const bind_addr = try std.Io.net.IpAddress.parse(cfg.host, cfg.port);
         self.listen_tcp = try xev.TCP.init(bind_addr);
+        storage.setTcpNoDelay(self.listen_tcp.fd);
         try self.listen_tcp.bind(bind_addr);
         try self.listen_tcp.listen(128);
 
@@ -213,25 +235,93 @@ pub const Server = struct {
         errdefer self.sweep_timer.deinit();
         self.hatch_timer = try xev.Timer.init();
         self.hatch_timer_active = false;
+        errdefer self.hatch_timer.deinit();
+
+        self.s3_wake = try xev.Async.init();
+        errdefer self.s3_wake.deinit();
+
+        if (self.cfg.s3Enabled()) {
+            try self.s3_worker.start(self.io, self.allocator, self.cfg, notifyS3Wake, self);
+        }
         return self;
+    }
+
+    fn notifyS3Wake(ctx: ?*anyopaque) void {
+        const self: *Server = @ptrCast(@alignCast(ctx.?));
+        self.s3_wake.notify() catch {};
+    }
+
+    fn onS3Wake(
+        ud: ?*Server,
+        loop: *xev.Loop,
+        c: *xev.Completion,
+        r: xev.Async.WaitError!void,
+    ) xev.CallbackAction {
+        _ = loop;
+        _ = c;
+        r catch {};
+        const self = ud.?;
+        if (self.stop_flag.load(.acquire)) {
+            self.s3_wake_armed = false;
+            return .disarm;
+        }
+        self.drainS3Completions();
+        return .rearm;
+    }
+
+    const SHUTDOWN_DRAIN_MAX_POLLS: u32 = 80;
+    const SHUTDOWN_DRAIN_POLL_NS: i64 = 25_000_000;
+
+    fn hibernateWarmEggsForShutdown(self: *Server) bool {
+        const now_ms = egg_table.nowMs();
+        var any_hibernating = false;
+        for (0..config.MAX_EGGS) |i| {
+            const idx: u16 = @intCast(i);
+            if (self.eggs.states[idx] == .warm) {
+                self.hibernateEggSlot(idx, now_ms);
+                any_hibernating = true;
+            }
+        }
+        return any_hibernating;
+    }
+
+    fn hasPendingShutdownWork(self: *const Server) bool {
+        for (0..config.MAX_EGGS) |i| {
+            if (self.eggs.states[i] == .hibernating or self.s3_hibernate_in_flight[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn drainHibernatingOnShutdown(self: *Server) void {
+        var polls: u32 = 0;
+        while (polls < SHUTDOWN_DRAIN_MAX_POLLS) : (polls += 1) {
+            if (self.cfg.isolation != .pool) {
+                self.reapPoolOrProcess(egg_table.nowMs());
+            }
+            self.drainS3Completions();
+            if (!self.hasPendingShutdownWork()) break;
+            const ts = std.c.timespec{ .sec = 0, .nsec = @intCast(SHUTDOWN_DRAIN_POLL_NS) };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        assert(polls <= SHUTDOWN_DRAIN_MAX_POLLS);
     }
 
     pub fn destroy(self: *Server) void {
         self.upstream_pool.closeAll();
+        self.peer_pool.closeAll();
         self.zygotes.terminateAll();
-        if (self.cfg.isolation == .pool) {
-            const now_ms = egg_table.nowMs();
-            for (0..config.MAX_EGGS) |i| {
-                const idx: u16 = @intCast(i);
-                if (self.eggs.states[idx] == .warm) {
-                    self.hibernateEggSlot(idx, now_ms);
-                }
-            }
-            self.workers.terminateAll();
-        } else {
-            self.workers.terminateAll();
+        const any_hibernating = self.hibernateWarmEggsForShutdown();
+        if (any_hibernating or self.hasPendingShutdownWork()) {
+            self.drainHibernatingOnShutdown();
+        }
+        self.workers.terminateAll();
+        if (self.cfg.isolation != .pool) {
             self.eggs.terminateAll(self.io, self.cfg, self.allocator);
         }
+        self.s3_worker.stop();
+        self.s3_wake.deinit();
         self.hatch_timer.deinit();
         self.sweep_timer.deinit();
         self.loop.deinit();
@@ -241,6 +331,10 @@ pub const Server = struct {
     pub fn run(self: *Server) !void {
         self.listen_tcp.accept(&self.loop, &self.accept_comp, Server, self, onAccept);
         self.sweep_timer.run(&self.loop, &self.sweep_comp, config.SWEEP_INTERVAL_MS, Server, self, onSweepTimer);
+        if (self.s3_worker.active) {
+            self.s3_wake_armed = true;
+            self.s3_wake.wait(&self.loop, &self.s3_wake_comp, Server, self, onS3Wake);
+        }
         try self.loop.run(.until_done);
     }
 
@@ -265,9 +359,11 @@ pub const Server = struct {
         assert(self.conn_states[idx] == .free);
         const conn = &self.conns[idx];
         conn.client_tcp = client_tcp;
+        storage.setTcpNoDelay(client_tcp.fd);
         conn.client_open = true;
         conn.upstream_open = false;
         conn.upstream_reused = false;
+        conn.is_peer_forward = false;
         conn.egg_idx = NO_EGG;
         conn.egg_gen = 0;
         conn.egg_counted = false;
@@ -698,7 +794,7 @@ pub const Server = struct {
             if (egg_dir.len > 0) alarm_mod.writeAlarmFile(self.io, egg_dir, fire_at) catch {};
         }
         if (self.cfg.s3Enabled()) {
-            storage.pushRemoteAlarm(self.io, self.allocator, self.cfg, app_name, id, fire_at) catch {};
+            self.submitPushAlarm(app_name, id, fire_at);
         }
 
         var body_buf: [256]u8 = undefined;
@@ -720,7 +816,7 @@ pub const Server = struct {
             alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
         }
         if (self.cfg.s3Enabled()) {
-            storage.deleteRemoteAlarm(self.io, self.allocator, self.cfg, app_name, id);
+            self.submitDeleteAlarm(app_name, id);
         }
         var body_buf: [128]u8 = undefined;
         const body = std.fmt.bufPrint(&body_buf, "{{\"ok\":true,\"canceled\":{}}}", .{canceled}) catch "{\"ok\":true}";
@@ -770,6 +866,14 @@ pub const Server = struct {
     fn flushAndReleaseForMigration(self: *Server, idx: u16, app_name: []const u8, id: []const u8, now_ms: i64) void {
         if (self.cfg.isolation == .pool) {
             self.hibernateEggSlot(idx, now_ms);
+            if (self.s3_hibernate_in_flight[idx]) {
+                var polls: u32 = 0;
+                while (polls < SHUTDOWN_DRAIN_MAX_POLLS and self.s3_hibernate_in_flight[idx]) : (polls += 1) {
+                    self.drainS3Completions();
+                    const ts = std.c.timespec{ .sec = 0, .nsec = @intCast(SHUTDOWN_DRAIN_POLL_NS) };
+                    _ = std.c.nanosleep(&ts, null);
+                }
+            }
             return;
         }
         const pid = self.eggs.pids[idx];
@@ -855,6 +959,24 @@ pub const Server = struct {
             return;
         };
 
+        if (self.s3_worker.active) {
+            self.beginAsyncS3Hatch(idx, now_ms) catch |err| {
+                log.emit(self.cfg.node_id, "egg_hatch_error", app_name, id, "\"err\":\"{s}\"", .{@errorName(err)});
+                self.eggs.clearSlot(idx);
+                if (err == error.StorageQuotaExceeded) {
+                    self.sendErrorResponse(conn, 507, "Insufficient Storage", "max stored eggs quota exceeded");
+                } else {
+                    self.sendErrorResponse(conn, 500, "Internal Server Error", "failed to hatch egg");
+                }
+                return;
+            };
+            conn.egg_idx = idx;
+            conn.egg_gen = self.eggs.slot_gen[idx];
+            self.conn_states[conn.idx] = .waiting_hatch;
+            self.scheduleHatchProbe();
+            return;
+        }
+
         const outcome = self.hatchOrClaimEgg(idx, now_ms) catch |err| {
             log.emit(self.cfg.node_id, "egg_hatch_error", app_name, id, "\"err\":\"{s}\"", .{@errorName(err)});
             self.eggs.clearSlot(idx);
@@ -898,10 +1020,12 @@ pub const Server = struct {
         egg_id: []const u8,
         peer: storage.PeerOwner,
     ) void {
-        const req_len = http.buildPeerForwardRequest(
+        const want_peer_ka = !conn.parsed.is_websocket and !conn.parsed.wants_sse;
+        const req_len = http.buildPeerForwardRequestMode(
             &conn.write_buf,
             conn.parsed,
             conn.read_buf[0..conn.read_len],
+            want_peer_ka,
         ) catch {
             self.sendErrorResponse(conn, 413, "Payload Too Large", "request head exceeds forward buffer");
             return;
@@ -911,7 +1035,7 @@ pub const Server = struct {
             self.sendErrorResponse(conn, 502, "Bad Gateway", "peer not allowed");
             return;
         }
-        const addr = std.Io.net.IpAddress.resolve(self.io, peer.hostSlice(), peer.port) catch {
+        const addr = storage.resolveHostPort(peer.hostSlice(), peer.port) catch {
             self.sendErrorResponse(conn, 502, "Bad Gateway", "peer resolve failed");
             return;
         };
@@ -919,19 +1043,32 @@ pub const Server = struct {
             self.sendErrorResponse(conn, 502, "Bad Gateway", "peer address forbidden");
             return;
         }
-        const upstream = xev.TCP.init(addr) catch {
-            self.sendErrorResponse(conn, 502, "Bad Gateway", "peer socket init failed");
-            return;
+        var reused = false;
+        const upstream = blk: {
+            if (want_peer_ka) {
+                if (self.peer_pool.acquire(addr)) |pooled| {
+                    reused = true;
+                    break :blk pooled;
+                }
+            }
+            break :blk xev.TCP.init(addr) catch {
+                self.sendErrorResponse(conn, 502, "Bad Gateway", "peer socket init failed");
+                return;
+            };
         };
+        if (!reused) storage.setTcpNoDelay(upstream.fd);
 
         self.peer_forwards_total += 1;
         log.emit(self.cfg.node_id, "peer_forward", app_name, egg_id, "\"peer\":\"{s}:{d}\"", .{ peer.hostSlice(), peer.port });
 
         conn.egg_idx = NO_EGG;
+        conn.egg_gen = 0;
         conn.egg_counted = false;
+        conn.is_peer_forward = true;
+        conn.peer_addr = addr;
         conn.upstream_tcp = upstream;
         conn.upstream_open = true;
-        conn.upstream_reused = false;
+        conn.upstream_reused = reused;
         conn.write_len = req_len;
         conn.write_off = 0;
         conn.resp_len = 0;
@@ -944,8 +1081,20 @@ pub const Server = struct {
         conn.upstream_eof = false;
         conn.sent_any_resp = false;
         conn.is_direct_response = false;
-        self.conn_states[conn.idx] = .connecting_upstream;
 
+        if (reused) {
+            self.conn_states[conn.idx] = .writing_upstream;
+            conn.upstream_tcp.write(
+                &self.loop,
+                &conn.comp,
+                .{ .slice = conn.write_buf[0..conn.write_len] },
+                Conn,
+                conn,
+                onUpstreamWrite,
+            );
+            return;
+        }
+        self.conn_states[conn.idx] = .connecting_upstream;
         conn.upstream_tcp.connect(&self.loop, &conn.comp, addr, Conn, conn, onUpstreamConnect);
     }
 
@@ -958,12 +1107,38 @@ pub const Server = struct {
 
     fn retryStalePooledUpstream(self: *Server, conn: *Conn) bool {
         if (!conn.upstream_reused or conn.sent_any_resp or conn.req_body_remaining > 0) return false;
+        if (conn.is_peer_forward) {
+            const addr = conn.peer_addr;
+            const fresh = xev.TCP.init(addr) catch return false;
+            storage.setTcpNoDelay(fresh.fd);
+            const req_len = http.buildPeerForwardRequestMode(&conn.write_buf, conn.parsed, conn.read_buf[0..conn.read_len], true) catch {
+                _ = std.c.close(fresh.fd);
+                return false;
+            };
+            _ = std.c.close(conn.upstream_tcp.fd);
+            conn.upstream_tcp = fresh;
+            conn.upstream_open = true;
+            conn.upstream_reused = false;
+            conn.write_len = req_len;
+            conn.write_off = 0;
+            conn.resp_len = 0;
+            conn.resp_off = 0;
+            conn.resp_head_parsed = false;
+            conn.resp_framed = false;
+            conn.resp_body_remaining = 0;
+            conn.upstream_keep_alive = false;
+            conn.client_keep_alive = false;
+            self.conn_states[conn.idx] = .connecting_upstream;
+            conn.upstream_tcp.connect(&self.loop, &conn.comp, addr, Conn, conn, onUpstreamConnect);
+            return true;
+        }
         const egg_idx = conn.egg_idx;
         if (egg_idx >= config.MAX_EGGS or self.eggs.states[egg_idx] != .warm) return false;
 
         const port = self.eggs.ports[egg_idx];
         const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return false;
         const fresh = xev.TCP.init(addr) catch return false;
+        storage.setTcpNoDelay(fresh.fd);
         const req_len = self.buildEggForwardReq(conn, egg_idx, true) catch {
             _ = std.c.close(fresh.fd);
             return false;
@@ -1019,6 +1194,7 @@ pub const Server = struct {
                 return;
             };
         };
+        if (!reused) storage.setTcpNoDelay(upstream.fd);
 
         self.eggs.in_flight[egg_idx] += 1;
         self.eggs.last_active_ms[egg_idx] = egg_table.nowMs();
@@ -1039,6 +1215,7 @@ pub const Server = struct {
         conn.upstream_tcp = upstream;
         conn.upstream_open = true;
         conn.upstream_reused = reused;
+        conn.is_peer_forward = false;
         conn.write_len = req_len;
         conn.write_off = 0;
         conn.resp_len = 0;
@@ -1290,7 +1467,9 @@ pub const Server = struct {
             if (body_in_head <= cl) {
                 conn.resp_framed = true;
                 conn.resp_body_remaining = cl - body_in_head;
-                const can_pool = !rh.connection_close and conn.egg_idx < config.MAX_EGGS and self.eggs.states[conn.egg_idx] == .warm;
+                const is_local_warm = conn.egg_idx < config.MAX_EGGS and self.eggs.states[conn.egg_idx] == .warm;
+                const is_peer_ka = conn.is_peer_forward and !conn.parsed.is_websocket and !conn.is_sse;
+                const can_pool = !rh.connection_close and (is_local_warm or is_peer_ka);
                 conn.upstream_keep_alive = can_pool;
                 conn.client_keep_alive = conn.parsed.keep_alive and !rh.connection_close and conn.keep_alive_count < config.MAX_KEEP_ALIVE_REQS;
                 if (!conn.client_keep_alive) {
@@ -1400,13 +1579,22 @@ pub const Server = struct {
     fn completeFramedProxiedResponse(self: *Server, conn: *Conn) void {
         assert(conn.resp_framed and conn.resp_body_remaining == 0);
         if (conn.upstream_open) {
-            const gen_ok = conn.egg_idx < config.MAX_EGGS and
-                conn.egg_gen == self.eggs.slot_gen[conn.egg_idx] and
-                self.eggs.states[conn.egg_idx] == .warm;
-            if (conn.upstream_keep_alive and gen_ok) {
-                self.upstream_pool.release(self.eggs.ports[conn.egg_idx], self.eggs.epochs[conn.egg_idx], conn.upstream_tcp, egg_table.nowMs());
+            if (conn.is_peer_forward) {
+                if (conn.upstream_keep_alive) {
+                    self.peer_pool.release(conn.peer_addr, conn.upstream_tcp, egg_table.nowMs());
+                } else {
+                    _ = std.c.close(conn.upstream_tcp.fd);
+                }
+                conn.is_peer_forward = false;
             } else {
-                _ = std.c.close(conn.upstream_tcp.fd);
+                const gen_ok = conn.egg_idx < config.MAX_EGGS and
+                    conn.egg_gen == self.eggs.slot_gen[conn.egg_idx] and
+                    self.eggs.states[conn.egg_idx] == .warm;
+                if (conn.upstream_keep_alive and gen_ok) {
+                    self.upstream_pool.release(self.eggs.ports[conn.egg_idx], self.eggs.epochs[conn.egg_idx], conn.upstream_tcp, egg_table.nowMs());
+                } else {
+                    _ = std.c.close(conn.upstream_tcp.fd);
+                }
             }
             conn.upstream_open = false;
             conn.upstream_reused = false;
@@ -1935,6 +2123,17 @@ pub const Server = struct {
             self.closeConn(conn);
             return;
         };
+        if (self.s3_worker.active) {
+            self.beginAsyncS3Hatch(idx, now_ms) catch {
+                self.eggs.clearSlot(idx);
+                self.closeConn(conn);
+                return;
+            };
+            conn.egg_idx = idx;
+            conn.egg_gen = self.eggs.slot_gen[idx];
+            self.scheduleHatchProbe();
+            return;
+        }
         const outcome = self.hatchOrClaimEgg(idx, now_ms) catch {
             self.eggs.clearSlot(idx);
             self.closeConn(conn);
@@ -2031,6 +2230,7 @@ pub const Server = struct {
             self.closeConn(conn);
             return;
         };
+        storage.setTcpNoDelay(upstream.fd);
 
         self.eggs.in_flight[egg_idx] += 1;
         self.eggs.last_active_ms[egg_idx] = egg_table.nowMs();
@@ -2313,6 +2513,7 @@ pub const Server = struct {
         conn.sent_any_resp = false;
         conn.is_direct_response = false;
         conn.upstream_reused = false;
+        conn.is_peer_forward = false;
         conn.resp_head_parsed = false;
         conn.resp_framed = false;
         conn.resp_body_remaining = 0;
@@ -2445,7 +2646,11 @@ pub const Server = struct {
             if (!reaped.clean_hibernate or self.eggs.in_flight[reaped.slot_idx] > 0) {
                 self.failConnsForEgg(reaped.slot_idx, 502, "Bad Gateway", "egg process exited");
             }
-            self.eggs.finishReapedSlot(reaped, self.io, self.cfg, self.allocator, now_ms, &self.alarms);
+            if (reaped.clean_hibernate and self.s3_worker.active) {
+                self.finishReapedAsyncS3(reaped, now_ms);
+            } else {
+                self.eggs.finishReapedSlot(reaped, self.io, self.cfg, self.allocator, now_ms, &self.alarms);
+            }
         }
     }
 
@@ -2488,6 +2693,17 @@ pub const Server = struct {
         for (0..config.MAX_EGGS) |i| {
             const egg_idx: u16 = @intCast(i);
             if (self.eggs.states[egg_idx] != .hatching) continue;
+            if (self.s3_hatch_in_flight[egg_idx]) {
+                if (now_ms - self.eggs.hatch_started_ms[egg_idx] > config.HATCH_TIMEOUT_MS) {
+                    self.pending_alarm[egg_idx] = false;
+                    self.s3_hatch_in_flight[egg_idx] = false;
+                    self.wakeWaitingConns(egg_idx, false);
+                    self.eggs.clearSlot(egg_idx);
+                } else {
+                    any_hatching = true;
+                }
+                continue;
+            }
             if (self.isEggSlotReady(egg_idx)) {
                 self.eggs.markWarm(egg_idx, now_ms);
                 self.wakeWaitingConns(egg_idx, true);
@@ -2496,10 +2712,10 @@ pub const Server = struct {
                     self.pending_alarm[egg_idx] = false;
                     alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
                     if (self.cfg.s3Enabled()) {
-                        storage.deleteRemoteAlarm(self.io, self.allocator, self.cfg, self.cfg.apps[self.eggs.app_idx[egg_idx]].name, self.eggs.getId(egg_idx));
+                        self.submitDeleteAlarm(self.cfg.apps[self.eggs.app_idx[egg_idx]].name, self.eggs.getId(egg_idx));
                     }
                     _ = self.sendEggInternalPost(egg_idx, "/__eggs/alarm");
-                } else if (self.cfg.s3Enabled()) {
+                } else if (self.cfg.s3Enabled() and !self.s3_worker.active) {
                     const app_i = self.eggs.app_idx[egg_idx];
                     if (storage.pullRemoteAlarm(self.io, self.allocator, self.cfg, self.cfg.apps[app_i].name, self.eggs.getId(egg_idx))) |fire_at| {
                         self.alarms.set(app_i, self.eggs.getId(egg_idx), fire_at) catch {};
@@ -2557,6 +2773,8 @@ pub const Server = struct {
 
         self.sweepActiveEggs(now_ms);
         self.upstream_pool.sweepExpired(now_ms, config.UPSTREAM_POOL_IDLE_MS);
+        self.peer_pool.sweepExpired(now_ms, config.UPSTREAM_POOL_IDLE_MS);
+        self.drainS3Completions();
         self.sweepZygotes(now_ms);
         self.sweepWsSseHibernation(now_ms);
         self.sweepRemoteAlarms(now_ms);
@@ -2623,6 +2841,26 @@ pub const Server = struct {
             lease.releaseLease(self.io, egg_dir, epoch, now_ms);
             if (self.cfg.s3Enabled()) {
                 var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+                if (self.s3_worker.active) {
+                    var job: s3_worker_mod.S3Job = .{
+                        .kind = .hibernate_push,
+                        .egg_idx = egg_idx,
+                        .slot_gen = self.eggs.slot_gen[egg_idx],
+                        .epoch = epoch,
+                        .now_ms = now_ms,
+                    };
+                    job.setApp(app_name);
+                    job.setId(egg_id);
+                    if (std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir})) |db_path| {
+                        job.setDbPath(db_path);
+                    } else |_| {}
+                    job.setEtag(etag_buf[0..etag_slice.len]);
+                    if (self.s3_worker.submit(job)) {
+                        self.eggs.beginHibernate(egg_idx, now_ms);
+                        self.s3_hibernate_in_flight[egg_idx] = true;
+                        return;
+                    }
+                }
                 if (std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir})) |db_path| {
                     storage.pushSnapshot(self.io, self.allocator, self.cfg, app_name, egg_id, db_path, epoch) catch |err| {
                         log.emit(self.cfg.node_id, "s3_push_error", app_name, egg_id, "\"err\":\"{s}\"", .{@errorName(err)});
@@ -2660,7 +2898,7 @@ pub const Server = struct {
         @memcpy(self.eggs.egg_dirs[idx][0..egg_dir_abs.len], egg_dir_abs);
         self.eggs.egg_dir_lens[idx] = @intCast(egg_dir_abs.len);
 
-        if (self.cfg.s3Enabled()) {
+        if (self.cfg.s3Enabled() and !self.eggs.s3_synced[idx]) {
             var db_abs_buf: [config.MAX_PATH_BYTES]u8 = undefined;
             const db_abs = try std.fmt.bufPrint(&db_abs_buf, "{s}/egg.db", .{egg_dir_abs});
             if (try self.eggs.syncRemoteOnHatch(idx, self.io, self.cfg, self.allocator, app_name, egg_id, db_abs, now_ms)) |peer| {
@@ -2786,6 +3024,25 @@ pub const Server = struct {
         if (now_ms - self.eggs.last_lease_renew_ms[egg_idx] < config.LEASE_RENEW_MS) return;
         self.eggs.last_lease_renew_ms[egg_idx] = now_ms;
         const app_name = self.cfg.apps[self.eggs.app_idx[egg_idx]].name;
+        if (self.s3_worker.active) {
+            if (self.s3_renew_in_flight[egg_idx]) return;
+            var job: s3_worker_mod.S3Job = .{
+                .kind = .lease_renew,
+                .egg_idx = egg_idx,
+                .slot_gen = self.eggs.slot_gen[egg_idx],
+                .pid = self.eggs.pids[egg_idx],
+                .epoch = self.eggs.epochs[egg_idx],
+                .now_ms = now_ms,
+                .wall_now_ms = wall_now,
+            };
+            job.setApp(app_name);
+            job.setId(self.eggs.getId(egg_idx));
+            job.setEtag(self.eggs.getEtag(egg_idx));
+            if (self.s3_worker.submit(job)) {
+                self.s3_renew_in_flight[egg_idx] = true;
+            }
+            return;
+        }
         const res = storage.renewRemoteLease(
             self.io,
             self.allocator,
@@ -2831,7 +3088,9 @@ pub const Server = struct {
                     }
                 },
                 .hibernating => {
-                    if (now_ms - self.eggs.hibernate_started_ms[egg_idx] > config.HIBERNATE_GRACE_MS) {
+                    if (!self.s3_hibernate_in_flight[egg_idx] and
+                        now_ms - self.eggs.hibernate_started_ms[egg_idx] > config.HIBERNATE_GRACE_MS)
+                    {
                         self.eggs.killSlot(egg_idx, .KILL);
                     }
                 },
@@ -2843,6 +3102,14 @@ pub const Server = struct {
         if (!self.cfg.s3Enabled() or self.cfg.alarm_scan_interval_ms <= 0) return;
         if (now_ms - self.last_remote_alarm_scan_ms < self.cfg.alarm_scan_interval_ms) return;
         self.last_remote_alarm_scan_ms = now_ms;
+
+        if (self.s3_worker.active) {
+            if (self.s3_alarm_scan_in_flight) return;
+            if (self.s3_worker.submit(.{ .kind = .alarm_scan })) {
+                self.s3_alarm_scan_in_flight = true;
+            }
+            return;
+        }
 
         var keys: [32]storage.RemoteAlarmKey = undefined;
         const count = storage.listRemoteAlarmKeys(self.io, self.allocator, self.cfg, &keys);
@@ -2871,7 +3138,7 @@ pub const Server = struct {
                     .warm => {
                         alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
                         if (self.cfg.s3Enabled()) {
-                            storage.deleteRemoteAlarm(self.io, self.allocator, self.cfg, self.cfg.apps[alarm_app].name, alarm_id);
+                            self.submitDeleteAlarm(self.cfg.apps[alarm_app].name, alarm_id);
                         }
                         self.eggs.last_active_ms[egg_idx] = now_ms;
                         _ = self.sendEggInternalPost(egg_idx, "/__eggs/alarm");
@@ -2882,6 +3149,16 @@ pub const Server = struct {
             } else {
                 self.evictLruIfFull(now_ms);
                 const egg_idx = self.eggs.allocateSlot(alarm_app, alarm_id, self.cfg.base_egg_port, now_ms) orelse continue;
+                if (self.s3_worker.active) {
+                    self.pending_alarm[egg_idx] = true;
+                    self.beginAsyncS3Hatch(egg_idx, now_ms) catch {
+                        self.pending_alarm[egg_idx] = false;
+                        self.eggs.clearSlot(egg_idx);
+                        continue;
+                    };
+                    self.scheduleHatchProbe();
+                    continue;
+                }
                 const outcome = self.hatchOrClaimEgg(egg_idx, now_ms) catch {
                     self.eggs.clearSlot(egg_idx);
                     continue;
@@ -2891,7 +3168,7 @@ pub const Server = struct {
                         if (self.eggs.states[egg_idx] == .warm) {
                             alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(egg_idx));
                             if (self.cfg.s3Enabled()) {
-                                storage.deleteRemoteAlarm(self.io, self.allocator, self.cfg, self.cfg.apps[alarm_app].name, alarm_id);
+                                self.submitDeleteAlarm(self.cfg.apps[alarm_app].name, alarm_id);
                             }
                             self.eggs.last_active_ms[egg_idx] = now_ms;
                             _ = self.sendEggInternalPost(egg_idx, "/__eggs/alarm");
@@ -2957,6 +3234,28 @@ pub const Server = struct {
 
         var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
         const db_path = std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir}) catch return;
+        if (self.s3_worker.active) {
+            if (self.s3_backup_in_flight[egg_idx]) return;
+            if (self.eggs.snapshot_base_epoch[egg_idx] == 0) {
+                _ = self.sendEggInternalPost(egg_idx, "/__eggs/checkpoint");
+            }
+            var job: s3_worker_mod.S3Job = .{
+                .kind = .backup,
+                .egg_idx = egg_idx,
+                .slot_gen = self.eggs.slot_gen[egg_idx],
+                .epoch = self.eggs.epochs[egg_idx],
+                .snapshot_base_epoch = self.eggs.snapshot_base_epoch[egg_idx],
+                .wal_seq = self.eggs.wal_seq[egg_idx],
+                .wal_offset = self.eggs.wal_offset[egg_idx],
+            };
+            job.setApp(app_name);
+            job.setId(egg_id);
+            job.setDbPath(db_path);
+            if (self.s3_worker.submit(job)) {
+                self.s3_backup_in_flight[egg_idx] = true;
+            }
+            return;
+        }
         if (self.eggs.snapshot_base_epoch[egg_idx] != 0 and
             self.shipWalDelta(egg_idx, app_name, egg_id, db_path))
         {
@@ -3000,6 +3299,256 @@ pub const Server = struct {
                 conn.egg_idx = NO_EGG;
                 self.sendErrorResponse(conn, 504, "Gateway Timeout", "egg failed to hatch in time");
             }
+        }
+    }
+
+    fn submitPushAlarm(self: *Server, app_name: []const u8, id: []const u8, fire_at_ms: i64) void {
+        if (self.s3_worker.active) {
+            var job: s3_worker_mod.S3Job = .{ .kind = .push_alarm, .fire_at_ms = fire_at_ms };
+            job.setApp(app_name);
+            job.setId(id);
+            if (self.s3_worker.submit(job)) return;
+        }
+        storage.pushRemoteAlarm(self.io, self.allocator, self.cfg, app_name, id, fire_at_ms) catch {};
+    }
+
+    fn submitDeleteAlarm(self: *Server, app_name: []const u8, id: []const u8) void {
+        if (self.s3_worker.active) {
+            var job: s3_worker_mod.S3Job = .{ .kind = .delete_alarm };
+            job.setApp(app_name);
+            job.setId(id);
+            if (self.s3_worker.submit(job)) return;
+        }
+        storage.deleteRemoteAlarm(self.io, self.allocator, self.cfg, app_name, id);
+    }
+
+    fn beginAsyncS3Hatch(self: *Server, idx: u16, now_ms: i64) !void {
+        assert(idx < config.MAX_EGGS);
+        assert(self.s3_worker.active);
+        const app_i = self.eggs.app_idx[idx];
+        const app_name = self.cfg.apps[app_i].name;
+        const egg_id = self.eggs.getId(idx);
+
+        try lease.checkStorageQuota(self.io, self.cfg.data_dir, app_name, egg_id, self.cfg.max_stored_eggs);
+        var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+        const paths = try lease.prepareEggDir(self.io, self.cfg.data_dir, app_name, egg_id, &self.eggs.egg_dirs[idx], &db_buf);
+        self.eggs.egg_dir_lens[idx] = @intCast(paths.egg_dir.len);
+
+        var job: s3_worker_mod.S3Job = .{
+            .kind = .hatch_sync,
+            .egg_idx = idx,
+            .slot_gen = self.eggs.slot_gen[idx],
+            .app_idx = app_i,
+            .pid = std.c.getpid(),
+            .now_ms = now_ms,
+            .wall_now_ms = alarm_mod.nowWallMs(),
+        };
+        job.setApp(app_name);
+        job.setId(egg_id);
+        job.setDbPath(paths.db_path);
+        if (!self.s3_worker.submit(job)) return error.S3QueueFull;
+        self.s3_hatch_in_flight[idx] = true;
+    }
+
+    fn finishReapedAsyncS3(self: *Server, reaped: egg_table.EggTable.ReapedExit, now_ms: i64) void {
+        const slot_idx = reaped.slot_idx;
+        const egg_dir = self.eggs.getEggDir(slot_idx);
+        const app_i = self.eggs.app_idx[slot_idx];
+        const app_name = self.cfg.apps[app_i].name;
+        const egg_id = self.eggs.getId(slot_idx);
+
+        if (alarm_mod.readAlarmFile(self.io, egg_dir)) |fire_at| {
+            self.alarms.set(app_i, egg_id, fire_at) catch {};
+        }
+        lease.releaseLease(self.io, egg_dir, self.eggs.epochs[slot_idx], now_ms);
+        self.eggs.hibernations_total += 1;
+        log.emit(self.cfg.node_id, "egg_hibernate", app_name, egg_id, "\"epoch\":{d}", .{self.eggs.epochs[slot_idx]});
+
+        var job: s3_worker_mod.S3Job = .{
+            .kind = .hibernate_push,
+            .egg_idx = slot_idx,
+            .slot_gen = self.eggs.slot_gen[slot_idx],
+            .epoch = self.eggs.epochs[slot_idx],
+            .now_ms = now_ms,
+        };
+        job.setApp(app_name);
+        job.setId(egg_id);
+        var db_buf: [config.MAX_PATH_BYTES]u8 = undefined;
+        if (std.fmt.bufPrint(&db_buf, "{s}/egg.db", .{egg_dir})) |db_path| {
+            job.setDbPath(db_path);
+        } else |_| {}
+        job.setEtag(self.eggs.getEtag(slot_idx));
+        if (self.s3_worker.submit(job)) {
+            self.s3_hibernate_in_flight[slot_idx] = true;
+        } else {
+            self.eggs.clearSlot(slot_idx);
+        }
+    }
+
+    fn drainS3Completions(self: *Server) void {
+        var processed: u32 = 0;
+        while (processed < s3_worker_mod.MAX_S3_JOBS) : (processed += 1) {
+            const res = self.s3_worker.pollResult() orelse break;
+            switch (res.payload) {
+                .hatch_sync => |out| self.handleS3HatchResult(res.egg_idx, res.slot_gen, out),
+                .lease_renew => |out| self.handleS3RenewResult(res.egg_idx, res.slot_gen, out),
+                .backup => |out| self.handleS3BackupResult(res.egg_idx, res.slot_gen, out),
+                .hibernate_push => |out| self.handleS3HibernateResult(res.egg_idx, res.slot_gen, out.pushed),
+                .alarm_scan => self.handleS3AlarmScanResult(),
+            }
+        }
+    }
+
+    fn failWaitingForS3Hatch(self: *Server, idx: u16, slot_gen: u64, status: u16, reason: []const u8, msg: []const u8) void {
+        for (0..config.MAX_CONNS) |i| {
+            const st = self.conn_states[i];
+            if (st != .waiting_hatch and st != .waking_ws_sse) continue;
+            const conn = &self.conns[i];
+            if (conn.egg_idx != idx or conn.egg_gen != slot_gen) continue;
+            conn.egg_idx = NO_EGG;
+            conn.egg_gen = 0;
+            if (st == .waiting_hatch) {
+                self.sendErrorResponse(conn, status, reason, msg);
+            } else {
+                self.closeConn(conn);
+            }
+        }
+    }
+
+    fn forwardWaitingToPeer(self: *Server, idx: u16, slot_gen: u64, app_name: []const u8, egg_id: []const u8, peer: storage.PeerOwner) void {
+        for (0..config.MAX_CONNS) |i| {
+            const st = self.conn_states[i];
+            if (st != .waiting_hatch and st != .waking_ws_sse) continue;
+            const conn = &self.conns[i];
+            if (conn.egg_idx != idx or conn.egg_gen != slot_gen) continue;
+            conn.egg_idx = NO_EGG;
+            conn.egg_gen = 0;
+            if (st == .waiting_hatch) {
+                if (conn.parsed.forwarded) {
+                    self.sendErrorResponse(conn, 508, "Loop Detected", "cross-node forwarding loop");
+                } else {
+                    self.startPeerForward(conn, app_name, egg_id, peer);
+                }
+            } else {
+                self.closeConn(conn);
+            }
+        }
+    }
+
+    fn handleS3HatchResult(self: *Server, idx: u16, slot_gen: u64, out: s3_worker_mod.HatchOutcome) void {
+        if (idx >= config.MAX_EGGS or self.eggs.slot_gen[idx] != slot_gen) return;
+        self.s3_hatch_in_flight[idx] = false;
+        if (self.eggs.states[idx] != .hatching) return;
+
+        const app_i = self.eggs.app_idx[idx];
+        const app_name = self.cfg.apps[app_i].name;
+        const egg_id = self.eggs.getId(idx);
+
+        switch (out) {
+            .acquired => |acq| {
+                self.eggs.applyRemoteLeaseAndPull(idx, acq.lease, acq.pull);
+                const now_ms = egg_table.nowMs();
+                const spawn_out = self.hatchOrClaimEgg(idx, now_ms) catch |err| {
+                    log.emit(self.cfg.node_id, "egg_hatch_error", app_name, egg_id, "\"err\":\"{s}\"", .{@errorName(err)});
+                    self.pending_alarm[idx] = false;
+                    self.failWaitingForS3Hatch(idx, slot_gen, 500, "Internal Server Error", "failed to hatch egg");
+                    self.eggs.clearSlot(idx);
+                    return;
+                };
+                switch (spawn_out) {
+                    .spawned => {
+                        if (self.eggs.states[idx] == .warm) {
+                            self.wakeWaitingConns(idx, true);
+                            self.wakeParkedSseForEgg(idx);
+                            if (self.pending_alarm[idx]) {
+                                self.pending_alarm[idx] = false;
+                                alarm_mod.deleteAlarmFile(self.io, self.eggs.getEggDir(idx));
+                                self.submitDeleteAlarm(app_name, egg_id);
+                                _ = self.sendEggInternalPost(idx, "/__eggs/alarm");
+                            }
+                        } else {
+                            self.scheduleHatchProbe();
+                        }
+                    },
+                    .owned_by_peer => |peer| {
+                        self.pending_alarm[idx] = false;
+                        self.forwardWaitingToPeer(idx, slot_gen, app_name, egg_id, peer);
+                        self.eggs.clearSlot(idx);
+                    },
+                }
+            },
+            .owned_by_peer => |peer| {
+                self.pending_alarm[idx] = false;
+                self.forwardWaitingToPeer(idx, slot_gen, app_name, egg_id, peer);
+                self.eggs.clearSlot(idx);
+            },
+            .lease_conflict => {
+                self.pending_alarm[idx] = false;
+                self.failWaitingForS3Hatch(idx, slot_gen, 409, "Conflict", "remote lease conflict");
+                self.eggs.clearSlot(idx);
+            },
+            .failed => {
+                self.pending_alarm[idx] = false;
+                self.failWaitingForS3Hatch(idx, slot_gen, 500, "Internal Server Error", "failed to hatch egg");
+                self.eggs.clearSlot(idx);
+            },
+        }
+    }
+
+    fn handleS3RenewResult(self: *Server, idx: u16, slot_gen: u64, out: s3_worker_mod.LeaseRenewOutcome) void {
+        if (idx >= config.MAX_EGGS or self.eggs.slot_gen[idx] != slot_gen) return;
+        self.s3_renew_in_flight[idx] = false;
+        if (self.eggs.states[idx] != .warm) return;
+        switch (out.status) {
+            .ok => {
+                self.eggs.etag_lens[idx] = out.etag_len;
+                if (out.etag_len > 0) @memcpy(self.eggs.etags[idx][0..out.etag_len], out.etag[0..out.etag_len]);
+                self.eggs.lease_expires_wall_ms[idx] = out.expires_wall_ms;
+            },
+            .lost_lease => self.fenceEgg(idx, "cas_conflict"),
+            .transient_error => {},
+        }
+    }
+
+    fn handleS3BackupResult(self: *Server, idx: u16, slot_gen: u64, out: s3_worker_mod.BackupOutcome) void {
+        if (idx >= config.MAX_EGGS or self.eggs.slot_gen[idx] != slot_gen) return;
+        self.s3_backup_in_flight[idx] = false;
+        if (!out.ok) return;
+        if (self.eggs.states[idx] == .free) return;
+        const app_name = self.cfg.apps[self.eggs.app_idx[idx]].name;
+        const egg_id = self.eggs.getId(idx);
+        self.eggs.snapshot_base_epoch[idx] = out.base_epoch;
+        self.eggs.wal_seq[idx] = out.wal_seq;
+        self.eggs.wal_offset[idx] = out.wal_offset;
+        self.eggs.s3_backups_total += 1;
+        if (out.is_wal) {
+            log.emit(self.cfg.node_id, "s3_wal_backup", app_name, egg_id, "\"seq\":{d}", .{out.wal_seq});
+        } else {
+            log.emit(self.cfg.node_id, "s3_backup", app_name, egg_id, "\"epoch\":{d}", .{out.base_epoch});
+        }
+    }
+
+    fn handleS3HibernateResult(self: *Server, idx: u16, slot_gen: u64, pushed: bool) void {
+        if (idx >= config.MAX_EGGS or self.eggs.slot_gen[idx] != slot_gen) return;
+        self.s3_hibernate_in_flight[idx] = false;
+        if (pushed) self.eggs.s3_pushes_total += 1;
+        if (self.eggs.states[idx] == .hibernating) {
+            self.eggs.clearSlot(idx);
+        }
+    }
+
+    fn handleS3AlarmScanResult(self: *Server) void {
+        self.s3_alarm_scan_in_flight = false;
+        var items: [s3_worker_mod.MAX_SCANNED_ALARMS]s3_worker_mod.ScannedAlarm = undefined;
+        const count = self.s3_worker.copyAlarmScan(&items);
+        var i: u8 = 0;
+        while (i < count) : (i += 1) {
+            const app_name = items[i].appSlice();
+            const egg_id = items[i].idSlice();
+            const app_i = self.cfg.findApp(app_name) orelse continue;
+            if (self.eggs.findByKey(app_i, egg_id) != null) continue;
+            if (self.alarms.contains(app_i, egg_id)) continue;
+            self.alarms.set(app_i, egg_id, items[i].fire_at_ms) catch {};
         }
     }
 };

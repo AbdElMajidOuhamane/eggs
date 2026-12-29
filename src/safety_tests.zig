@@ -11,6 +11,7 @@ const upstream_pool_mod = @import("net/upstream_pool.zig");
 const alarm_mod = @import("lifecycle/alarm.zig");
 const egg_table = @import("lifecycle/egg_table.zig");
 const s3 = @import("storage/s3.zig");
+const s3_worker = @import("storage/s3_worker.zig");
 
 test "zero-alloc hot paths: http, pool, alarm, ui" {
     var ca: CountingAllocator = .{ .base = std.testing.allocator };
@@ -67,13 +68,27 @@ test "zero-alloc hot paths: http, pool, alarm, ui" {
     const shutdown_line = ui.formatShutdown(&line_buf, 3, 0, false);
     try std.testing.expect(shutdown_line.len > 0);
 
-    // 5. Response head parser & upstream pool invariants
+    // 5. Response head parser, upstream/peer pool & S3 ring queue invariants
     const raw_resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
     try std.testing.expect(http.parseResponseHead(raw_resp, false) == .ok);
+    const peer_fwd_len = try http.buildPeerForwardRequestMode(&fwd_buf, parsed, raw_req, true);
+    try std.testing.expect(peer_fwd_len > 0);
     var up: upstream_pool_mod.UpstreamPool = .{};
     up.init();
     try std.testing.expect(up.acquire(19000, 1) == null);
     up.checkInvariants();
+
+    var pp: upstream_pool_mod.PeerPool = .{};
+    pp.init();
+    const peer_addr = try std.Io.net.IpAddress.parse("10.0.0.2", 8787);
+    try std.testing.expect(pp.acquire(peer_addr) == null);
+    pp.checkInvariants();
+
+    var rq: s3_worker.RingQueue(u32, 64) = .{};
+    rq.init();
+    try std.testing.expect(rq.push(42));
+    try std.testing.expectEqual(@as(?u32, 42), rq.pop());
+    rq.checkInvariants();
 
     try std.testing.expectEqual(@as(usize, 0), ca.alloc_count);
     try std.testing.expectEqual(@as(usize, 0), ca.bytes_allocated);

@@ -13,6 +13,8 @@ const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const TlsClient = std.crypto.tls.Client;
 
 pub const MAX_ETAG_LEN: usize = 128;
+const MAX_DNS_HOST_LEN: usize = 253;
+const MAX_DNS_RESULTS: u32 = 32;
 
 pub const Endpoint = struct {
     host: []const u8,
@@ -779,6 +781,7 @@ fn connectWithTimeout(addr: std.Io.net.IpAddress, timeout_sec: u32) !std.Io.net.
     }
 
     setFdNonBlocking(fd, false);
+    setTcpNoDelay(fd);
     setSocketTimeouts(fd, timeout_sec);
     return .{ .socket = .{ .handle = fd, .address = addr } };
 }
@@ -787,6 +790,56 @@ pub fn setSocketTimeouts(fd: std.posix.socket_t, sec: u32) void {
     const tv: std.c.timeval = .{ .sec = @intCast(sec), .usec = 0 };
     std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
     std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+}
+
+pub fn setTcpNoDelay(fd: std.posix.socket_t) void {
+    assert(fd >= 0);
+    const one: c_int = 1;
+    std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+}
+
+pub fn resolveHostPort(host: []const u8, port: u16) !std.Io.net.IpAddress {
+    if (port == 0 or host.len == 0 or host.len > MAX_DNS_HOST_LEN) return error.InvalidEndpoint;
+    if (std.mem.indexOfScalar(u8, host, 0) != null) return error.InvalidEndpoint;
+
+    if (std.Io.net.IpAddress.parse(host, port)) |addr| return addr else |_| {}
+
+    var host_z: [256]u8 = undefined;
+    assert(host.len < host_z.len);
+    @memcpy(host_z[0..host.len], host);
+    host_z[host.len] = 0;
+
+    var port_z: [8]u8 = undefined;
+    const port_s = std.fmt.bufPrint(port_z[0..7], "{d}", .{port}) catch return error.InvalidEndpoint;
+    assert(port_s.len < port_z.len);
+    port_z[port_s.len] = 0;
+
+    var hints: std.c.addrinfo = std.mem.zeroes(std.c.addrinfo);
+    hints.family = @intCast(std.posix.AF.UNSPEC);
+    hints.socktype = @intCast(std.posix.SOCK.STREAM);
+
+    var res: ?*std.c.addrinfo = null;
+    const rc = std.c.getaddrinfo(@ptrCast(&host_z), @ptrCast(&port_z), &hints, &res);
+    if (@backingInt(rc) != 0) return error.ResolveFailed;
+    defer if (res) |r| std.c.freeaddrinfo(r);
+
+    var cur = res;
+    var steps: u32 = 0;
+    while (cur != null and steps < MAX_DNS_RESULTS) : (steps += 1) {
+        const ai = cur.?;
+        cur = ai.next;
+        const sa = ai.addr orelse continue;
+        if (ai.family == @as(i32, @intCast(std.posix.AF.INET))) {
+            const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(sa));
+            return .{ .ip4 = .{ .bytes = @bitCast(sin.addr), .port = port } };
+        }
+        if (ai.family == @as(i32, @intCast(std.posix.AF.INET6))) {
+            const sin6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
+            return .{ .ip6 = .{ .bytes = sin6.addr, .port = port, .interface = .none } };
+        }
+    }
+    assert(steps <= MAX_DNS_RESULTS);
+    return error.ResolveFailed;
 }
 
 fn doS3Request(
@@ -800,7 +853,7 @@ fn doS3Request(
     if_none_match: ?[]const u8,
 ) !S3Response {
     const ep = try parseEndpoint(cfg.s3_endpoint.?);
-    const addr = try std.Io.net.IpAddress.resolve(io, ep.host, ep.port);
+    const addr = try resolveHostPort(ep.host, ep.port);
     const stream = try connectWithTimeout(addr, config.S3_IO_TIMEOUT_SEC);
     defer stream.close(io);
 
@@ -1192,4 +1245,34 @@ test "s3 SSRF ip filter, host validation, and etag sanitization" {
     try std.testing.expect(sock_fd >= 0);
     defer _ = std.c.close(sock_fd);
     setSocketTimeouts(sock_fd, 2);
+    setTcpNoDelay(sock_fd);
+    var nodelay: c_int = 0;
+    var opt_len: std.posix.socklen_t = @sizeOf(c_int);
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        std.c.getsockopt(sock_fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, @ptrCast(&nodelay), &opt_len),
+    );
+    try std.testing.expect(nodelay != 0);
+}
+
+test "s3 resolveHostPort parses IPs and resolves hostnames" {
+    const v4 = try resolveHostPort("127.0.0.1", 8787);
+    try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &v4.ip4.bytes);
+    try std.testing.expectEqual(@as(u16, 8787), v4.ip4.port);
+
+    const v6 = try resolveHostPort("::1", 9000);
+    try std.testing.expectEqual(@as(u16, 9000), v6.ip6.port);
+    try std.testing.expectEqual(@as(u8, 1), v6.ip6.bytes[15]);
+
+    const local = try resolveHostPort("localhost", 8080);
+    switch (local) {
+        .ip4 => |a| try std.testing.expectEqual(@as(u16, 8080), a.port),
+        .ip6 => |a| try std.testing.expectEqual(@as(u16, 8080), a.port),
+    }
+
+    try std.testing.expectError(error.InvalidEndpoint, resolveHostPort("", 80));
+    try std.testing.expectError(error.InvalidEndpoint, resolveHostPort("bad\x00host", 80));
+    try std.testing.expectError(error.InvalidEndpoint, resolveHostPort("localhost", 0));
+    const overlong_host: [MAX_DNS_HOST_LEN + 1]u8 = @splat('a');
+    try std.testing.expectError(error.InvalidEndpoint, resolveHostPort(&overlong_host, 80));
 }

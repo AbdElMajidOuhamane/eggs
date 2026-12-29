@@ -66,7 +66,10 @@ fn runDeploy(io: std.Io, args: []const []const u8) !void {
         std.process.exit(1);
     }
 
-    const addr = try std.Io.net.IpAddress.resolve(io, ep.host, ep.port);
+    const addr = storage.resolveHostPort(ep.host, ep.port) catch {
+        ui.printDeployResult(dc.app, dc.target, false, null, "could not resolve target host", color);
+        std.process.exit(1);
+    };
     const stream = addr.connect(io, .{ .mode = .stream }) catch {
         ui.printDeployResult(dc.app, dc.target, false, null, "could not connect to target", color);
         std.process.exit(1);

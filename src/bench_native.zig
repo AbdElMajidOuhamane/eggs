@@ -16,6 +16,9 @@ const ui = @import("core/ui.zig");
 const http = @import("net/http.zig");
 const alarm_mod = @import("lifecycle/alarm.zig");
 const egg_table = @import("lifecycle/egg_table.zig");
+const upstream_pool_mod = @import("net/upstream_pool.zig");
+const s3_worker = @import("storage/s3_worker.zig");
+const xev = @import("xev");
 
 const SAMPLES: usize = 512;
 
@@ -232,6 +235,48 @@ pub fn main() !void {
             samples[i] = (nowNs() - s0) / batch;
         }
         report("config_parse_args", nowNs() - t0, SAMPLES * batch, &samples, ca.alloc_count, ca.bytes_allocated, true);
+    }
+
+    // 9. PeerPool acquire / release (0 allocs)
+    {
+        var pp: upstream_pool_mod.PeerPool = .{};
+        pp.init();
+        const addr = try std.Io.net.IpAddress.parse("10.0.0.2", 8787);
+        pp.release(addr, xev.TCP.initFd(100), 1000);
+        ca.reset();
+        const batch: usize = 512;
+        const t0 = nowNs();
+        for (0..SAMPLES) |i| {
+            const s0 = nowNs();
+            for (0..batch) |_| {
+                const got = pp.acquire(addr).?;
+                pp.release(addr, got, 1000);
+            }
+            samples[i] = (nowNs() - s0) / batch;
+        }
+        pp.in_use = @splat(false);
+        pp.count = 0;
+        report("peer_pool_acq_rel", nowNs() - t0, SAMPLES * batch, &samples, ca.alloc_count, ca.bytes_allocated, true);
+    }
+
+    // 10. S3 RingQueue push / pop (0 allocs)
+    {
+        var rq: s3_worker.RingQueue(u64, 64) = .{};
+        rq.init();
+        ca.reset();
+        const batch: usize = 512;
+        const t0 = nowNs();
+        for (0..SAMPLES) |i| {
+            const s0 = nowNs();
+            for (0..batch) |j| {
+                const ok = rq.push(j);
+                assert(ok);
+                const got = rq.pop().?;
+                std.mem.doNotOptimizeAway(got);
+            }
+            samples[i] = (nowNs() - s0) / batch;
+        }
+        report("s3_ring_push_pop", nowNs() - t0, SAMPLES * batch, &samples, ca.alloc_count, ca.bytes_allocated, true);
     }
 
     assert(ca.balanced());

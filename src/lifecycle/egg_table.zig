@@ -57,6 +57,7 @@ pub const EggTable = struct {
     reload_pending: [config.MAX_EGGS]bool = @splat(false),
     epochs: [config.MAX_EGGS]u64 = @splat(0),
     slot_gen: [config.MAX_EGGS]u64 = @splat(0),
+    s3_synced: [config.MAX_EGGS]bool = @splat(false),
 
     // Cold columns (touched only on hatch, reap, and /_eggs/list).
     ids: [config.MAX_EGGS][config.MAX_EGG_ID_LEN]u8 = undefined,
@@ -93,6 +94,7 @@ pub const EggTable = struct {
         self.reload_pending = @splat(false);
         self.epochs = @splat(0);
         self.slot_gen = @splat(0);
+        self.s3_synced = @splat(false);
         self.id_lens = @splat(0);
         self.egg_dir_lens = @splat(0);
         self.etag_lens = @splat(0);
@@ -222,6 +224,7 @@ pub const EggTable = struct {
         self.wal_offset[idx] = 0;
         self.reload_pending[idx] = false;
         self.epochs[idx] = 0;
+        self.s3_synced[idx] = false;
         self.slot_gen[idx] +%= 1;
         if (self.slot_gen[idx] == 0) self.slot_gen[idx] = 1;
 
@@ -266,7 +269,7 @@ pub const EggTable = struct {
         );
         self.egg_dir_lens[idx] = @intCast(paths.egg_dir.len);
 
-        if (cfg.s3Enabled()) {
+        if (cfg.s3Enabled() and !self.s3_synced[idx]) {
             if (try self.syncRemoteOnHatch(idx, io, cfg, allocator, app_spec.name, egg_id, paths.db_path, now_ms)) |peer| {
                 return .{ .owned_by_peer = peer };
             }
@@ -323,7 +326,7 @@ pub const EggTable = struct {
         const paths = try lease.prepareEggDir(io, cfg.data_dir, app_spec.name, egg_id, &self.egg_dirs[idx], &db_buf);
         self.egg_dir_lens[idx] = @intCast(paths.egg_dir.len);
 
-        if (cfg.s3Enabled()) {
+        if (cfg.s3Enabled() and !self.s3_synced[idx]) {
             if (try self.syncRemoteOnHatch(idx, io, cfg, allocator, app_spec.name, egg_id, paths.db_path, now_ms)) |peer| {
                 return .{ .owned_by_peer = peer };
             }
@@ -348,6 +351,31 @@ pub const EggTable = struct {
         return .spawned;
     }
 
+    pub fn applyRemoteLeaseAndPull(
+        self: *EggTable,
+        idx: u16,
+        rlease: storage.RemoteLease,
+        pull_res: storage.PullResult,
+    ) void {
+        assert(idx < config.MAX_EGGS);
+        assert(self.states[idx] != .free);
+        assert(rlease.etag_len <= storage.MAX_ETAG_LEN);
+
+        self.epochs[idx] = rlease.epoch;
+        self.lease_expires_wall_ms[idx] = rlease.expires_ms;
+        self.etag_lens[idx] = rlease.etag_len;
+        if (rlease.etag_len > 0) {
+            @memcpy(self.etags[idx][0..rlease.etag_len], rlease.etag[0..rlease.etag_len]);
+        }
+        if (pull_res.pulled) {
+            self.s3_pulls_total += 1;
+            self.snapshot_base_epoch[idx] = pull_res.base_epoch;
+            self.wal_seq[idx] = pull_res.wal_seq;
+            self.wal_offset[idx] = pull_res.wal_bytes;
+        }
+        self.s3_synced[idx] = true;
+    }
+
     pub fn syncRemoteOnHatch(
         self: *EggTable,
         idx: u16,
@@ -363,19 +391,8 @@ pub const EggTable = struct {
         switch (lease_res) {
             .owned_by_peer => |peer| return peer,
             .acquired => |rlease| {
-                self.epochs[idx] = rlease.epoch;
-                self.lease_expires_wall_ms[idx] = rlease.expires_ms;
-                self.etag_lens[idx] = rlease.etag_len;
-                if (rlease.etag_len > 0) {
-                    @memcpy(self.etags[idx][0..rlease.etag_len], rlease.etag[0..rlease.etag_len]);
-                }
                 const pull_res = try storage.pullSnapshot(io, allocator, cfg, app_name, egg_id, db_path, rlease.epoch);
-                if (pull_res.pulled) {
-                    self.s3_pulls_total += 1;
-                    self.snapshot_base_epoch[idx] = pull_res.base_epoch;
-                    self.wal_seq[idx] = pull_res.wal_seq;
-                    self.wal_offset[idx] = pull_res.wal_bytes;
-                }
+                self.applyRemoteLeaseAndPull(idx, rlease, pull_res);
                 return null;
             },
         }
@@ -584,6 +601,7 @@ pub const EggTable = struct {
         self.last_backup_ms[idx] = 0;
         self.reload_pending[idx] = false;
         self.epochs[idx] = 0;
+        self.s3_synced[idx] = false;
         self.lease_expires_wall_ms[idx] = 0;
         self.snapshot_base_epoch[idx] = 0;
         self.wal_seq[idx] = 0;

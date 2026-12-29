@@ -564,7 +564,16 @@ pub fn buildPeerForwardRequest(
     req: ParsedRequest,
     raw_buf: []const u8,
 ) error{BufferTooSmall}!usize {
-    return buildRewriteRequest(out, req, raw_buf, req.target, null, null, true, false);
+    return buildPeerForwardRequestMode(out, req, raw_buf, false);
+}
+
+pub fn buildPeerForwardRequestMode(
+    out: []u8,
+    req: ParsedRequest,
+    raw_buf: []const u8,
+    upstream_keep_alive: bool,
+) error{BufferTooSmall}!usize {
+    return buildRewriteRequest(out, req, raw_buf, req.target, null, null, true, upstream_keep_alive);
 }
 
 fn appendForwardHeaders(
@@ -949,4 +958,10 @@ test "parseRequest rejects invalid methods, control chars, traversal, and obfusc
         error.BufferTooSmall,
         buildPoolForwardRequestMode(&tiny, parsed_pool, pool_req, "/tmp/a", true),
     );
+
+    var fwd_buf: [512]u8 = undefined;
+    const fwd_ka_len = try buildPeerForwardRequestMode(&fwd_buf, parsed_pool, pool_req, true);
+    try std.testing.expect(std.mem.indexOf(u8, fwd_buf[0..fwd_ka_len], "X-Eggs-Forwarded: 1\r\nConnection: keep-alive\r\n") != null);
+    const fwd_cl_len = try buildPeerForwardRequest(&fwd_buf, parsed_pool, pool_req);
+    try std.testing.expect(std.mem.indexOf(u8, fwd_buf[0..fwd_cl_len], "X-Eggs-Forwarded: 1\r\nConnection: close\r\n") != null);
 }

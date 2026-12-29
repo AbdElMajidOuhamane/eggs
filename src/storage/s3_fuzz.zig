@@ -2,14 +2,15 @@ const std = @import("std");
 const assert = std.debug.assert;
 const fuzz = @import("../testing/fuzz.zig");
 const s3 = @import("s3.zig");
+const s3_worker = @import("s3_worker.zig");
 
-// S3/R2 endpoint parser, peer address parser, lease JSON scanners, and
-// AWS SigV4 header signer: determinism, TLS port defaults, and output checks.
+// S3/R2 endpoint parser, peer address parser, lease JSON scanners,
+// AWS SigV4 header signer, and async worker ring queue invariants.
 
 pub const events_smoke: usize = 20_000;
 pub const events_default: ?usize = null;
 
-const Op = enum { endpoint, host_port, lease_json, sigv4, list_alarm_xml };
+const Op = enum { endpoint, host_port, lease_json, sigv4, list_alarm_xml, worker_queue };
 
 const endpoints = [_][]const u8{
     "http://127.0.0.1:9000",
@@ -49,12 +50,19 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     _ = gpa;
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
-    const enabled = fuzz.swarmTake(rand, 5);
-    comptime assert(5 == @typeInfo(Op).@"enum".field_names.len);
+    const enabled = fuzz.swarmTake(rand, 6);
+    comptime assert(6 == @typeInfo(Op).@"enum".field_names.len);
 
     var buf: [512]u8 = undefined;
     var sig_out1: [1024]u8 = undefined;
     var sig_out2: [1024]u8 = undefined;
+    var rq: s3_worker.RingQueue(u32, 64) = .{};
+    rq.init();
+    var model: [64]u32 = undefined;
+    var m_head: usize = 0;
+    var m_tail: usize = 0;
+    var m_len: usize = 0;
+    var next_val: u32 = 1;
 
     var events: usize = 0;
     while (args.events_max == null or events < args.events_max.?) : (events += 1) {
@@ -67,8 +75,43 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
             .lease_json => try fuzzLeaseJson(rand, &buf),
             .sigv4 => try fuzzSigV4(rand, &sig_out1, &sig_out2),
             .list_alarm_xml => try fuzzListAlarmXml(rand, &buf),
+            .worker_queue => try fuzzWorkerQueue(rand, &rq, &model, &m_head, &m_tail, &m_len, &next_val),
         }
     }
+}
+
+fn fuzzWorkerQueue(
+    rand: std.Random,
+    rq: *s3_worker.RingQueue(u32, 64),
+    model: *[64]u32,
+    m_head: *usize,
+    m_tail: *usize,
+    m_len: *usize,
+    next_val: *u32,
+) !void {
+    if (rand.boolean()) {
+        const v = next_val.*;
+        next_val.* +%= 1;
+        const ok = rq.push(v);
+        const expect_ok = m_len.* < 64;
+        if (ok != expect_ok) return error.RingPushMismatch;
+        if (ok) {
+            model[m_tail.*] = v;
+            m_tail.* = (m_tail.* + 1) & 63;
+            m_len.* += 1;
+        }
+    } else {
+        const got = rq.pop();
+        if (m_len.* == 0) {
+            if (got != null) return error.RingPopExpectedNull;
+        } else {
+            const want = model[m_head.*];
+            m_head.* = (m_head.* + 1) & 63;
+            m_len.* -= 1;
+            if (got == null or got.? != want) return error.RingPopMismatch;
+        }
+    }
+    if (rq.len != m_len.*) return error.RingLenMismatch;
 }
 
 fn fuzzListAlarmXml(rand: std.Random, buf: *[512]u8) !void {

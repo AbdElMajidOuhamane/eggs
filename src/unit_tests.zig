@@ -12,6 +12,7 @@ comptime {
     _ = @import("net/migration.zig");
     _ = @import("storage/lease.zig");
     _ = @import("storage/s3.zig");
+    _ = @import("storage/s3_worker.zig");
     _ = @import("storage/wal.zig");
     _ = @import("lifecycle/alarm.zig");
     _ = @import("lifecycle/egg_table.zig");
