@@ -10,6 +10,15 @@ N2_PID=""
 N3_PID=""
 
 cleanup() {
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        for f in "$TMP_DIR/s3.log" "$TMP_DIR/n1.log" "$TMP_DIR/n2.log" "$TMP_DIR/n3.log"; do
+            if [ -f "$f" ]; then
+                echo "=== $(basename "$f") ===" >&2
+                cat "$f" >&2
+            fi
+        done
+    fi
     for p in "$N1_PID" "$N2_PID" "$N3_PID" "$MOCK_PID"; do
         if [ -n "$p" ]; then
             kill -9 "$p" 2>/dev/null || true
@@ -131,7 +140,12 @@ class MockS3(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", 19181), MockS3).serve_forever()
 PY
 MOCK_PID=$!
-sleep 0.3
+i=0
+while [ "$i" -lt 50 ]; do
+    if curl -s -o /dev/null http://127.0.0.1:19181/_ready 2>/dev/null; then break; fi
+    i=$((i + 1)); sleep 0.1
+done
+curl -s -o /dev/null http://127.0.0.1:19181/_ready || { echo "mock s3 failed to start" >&2; exit 1; }
 
 # Node 1 (us-east, with region peer routing to eu-west)
 "$EGGS" --host 127.0.0.1 --port 18797 --base-port 30400 --data-dir "$TMP_DIR/n1" \
@@ -150,10 +164,11 @@ N2_PID=$!
 
 for p in 18797 18798; do
     i=0
-    while [ "$i" -lt 40 ]; do
+    while [ "$i" -lt 100 ]; do
         if curl -sf "http://127.0.0.1:$p/_eggs/health" >/dev/null 2>&1; then break; fi
         i=$((i + 1)); sleep 0.1
     done
+    curl -sf "http://127.0.0.1:$p/_eggs/health" >/dev/null 2>&1 || { echo "node on $p failed to start" >&2; exit 1; }
 done
 
 # 1. Hatch on Node 1 & verify region in lease.json
@@ -195,8 +210,14 @@ curl -sf -X POST -H "Authorization: Bearer mig_tok" "http://127.0.0.1:18797/_egg
 curl -sf http://127.0.0.1:18798/eggs/m1/ | grep -q '"count":2'
 curl -sf http://127.0.0.1:19181/eggs-mig/eggs/default/m1/lease.json | grep -q '"region":"eu-west"'
 
-# 4. Schedule alarm on Node 2, kill Node 2 with SIGKILL, verify alarm fires on Node 3
+# 4. Schedule alarm on Node 2, wait for async alarm.json upload, kill Node 2 with SIGKILL, verify alarm fires on Node 3
 curl -sf -X POST -H "Authorization: Bearer mig_tok" "http://127.0.0.1:18798/_eggs/alarm/m1?in_ms=500" >/dev/null
+i=0
+while [ "$i" -lt 50 ]; do
+    if curl -sf http://127.0.0.1:19181/eggs-mig/eggs/default/m1/alarm.json >/dev/null 2>&1; then break; fi
+    i=$((i + 1)); sleep 0.1
+done
+curl -sf http://127.0.0.1:19181/eggs-mig/eggs/default/m1/alarm.json >/dev/null 2>&1 || { echo "alarm.json not uploaded before SIGKILL" >&2; exit 1; }
 kill -9 "$N2_PID"; wait "$N2_PID" 2>/dev/null || true; N2_PID=""
 
 # Expire/clear lease in mock S3 to simulate TTL expiry after host crash, then start Node 3
@@ -209,14 +230,25 @@ curl -sf -X DELETE http://127.0.0.1:19181/eggs-mig/eggs/default/m1/lease.json >/
 N3_PID=$!
 
 i=0
-while [ "$i" -lt 40 ]; do
+while [ "$i" -lt 100 ]; do
     if curl -sf http://127.0.0.1:18799/_eggs/health >/dev/null 2>&1; then break; fi
     i=$((i + 1)); sleep 0.1
 done
+curl -sf http://127.0.0.1:18799/_eggs/health >/dev/null 2>&1 || { echo "node 3 failed to start" >&2; exit 1; }
 
-# Do NOT send an HTTP request to /eggs/m1/ first: Node 3 must discover and fire the remote alarm autonomously.
-sleep 1.4
+# Do NOT send an HTTP request to /eggs/m1/ first: wait until Node 3 autonomously discovers and deletes alarm.json.
+i=0
+while [ "$i" -lt 60 ]; do
+    if ! curl -sf http://127.0.0.1:19181/eggs-mig/eggs/default/m1/alarm.json >/dev/null 2>&1; then break; fi
+    i=$((i + 1)); sleep 0.1
+done
+! curl -sf http://127.0.0.1:19181/eggs-mig/eggs/default/m1/alarm.json >/dev/null 2>&1 || { echo "node 3 did not fire remote alarm autonomously" >&2; exit 1; }
 curl -sf http://127.0.0.1:18799/eggs/m1/ | grep -q '"count":2'
+i=0
+while [ "$i" -lt 20 ]; do
+    if curl -sf http://127.0.0.1:18799/eggs/m1/ | grep -q '"alarms":1'; then break; fi
+    i=$((i + 1)); sleep 0.1
+done
 curl -sf http://127.0.0.1:18799/eggs/m1/ | grep -q '"alarms":1'
 
 # 5. Regression: stale local alarm.txt on Node 1 must not double-fire when m1 migrates back.

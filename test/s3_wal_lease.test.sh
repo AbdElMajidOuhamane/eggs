@@ -9,6 +9,15 @@ NODE1_PID=""
 NODE2_PID=""
 
 cleanup() {
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        for f in "$TMP_DIR/s3.log" "$TMP_DIR/node1.log" "$TMP_DIR/node2.log"; do
+            if [ -f "$f" ]; then
+                echo "=== $(basename "$f") ===" >&2
+                cat "$f" >&2
+            fi
+        done
+    fi
     for p in "$NODE1_PID" "$NODE2_PID" "$MOCK_PID"; do
         if [ -n "$p" ]; then
             kill "$p" 2>/dev/null || true
@@ -95,7 +104,13 @@ class MockS3(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", 19180), MockS3).serve_forever()
 PY
 MOCK_PID=$!
-sleep 0.3
+i=0
+while [ "$i" -lt 50 ]; do
+    if curl -s -o /dev/null http://127.0.0.1:19180/_ready 2>/dev/null; then break; fi
+    i=$((i + 1))
+    sleep 0.1
+done
+curl -s -o /dev/null http://127.0.0.1:19180/_ready || { echo "mock s3 failed to start" >&2; exit 1; }
 
 # Node 1 with S3 enabled & fast periodic backup
 "$EGGS" \
@@ -115,26 +130,44 @@ sleep 0.3
 NODE1_PID=$!
 
 i=0
-while [ "$i" -lt 40 ]; do
+while [ "$i" -lt 100 ]; do
     if curl -sf http://127.0.0.1:18794/_eggs/health >/dev/null 2>&1; then break; fi
     i=$((i + 1))
     sleep 0.1
 done
+curl -sf http://127.0.0.1:18794/_eggs/health >/dev/null 2>&1 || { echo "node 1 failed to start" >&2; exit 1; }
 
 curl -sf -X POST http://127.0.0.1:18794/eggs/wal1/inc | grep -q '"count":1'
 curl -sf -X POST http://127.0.0.1:18794/eggs/wal1/inc | grep -q '"count":2'
 sleep 0.4
 curl -sf -X POST http://127.0.0.1:18794/eggs/wal1/inc | grep -q '"count":3'
-sleep 0.4
 
-# Verify backup ran
+# Verify backup ran (poll for async S3 worker completion)
+i=0
+while [ "$i" -lt 50 ]; do
+    if curl -sf -H "Authorization: Bearer s3_tok_123" http://127.0.0.1:18794/_eggs/metrics | grep -Eq '^eggs_s3_backups_total [1-9]' && \
+       curl -sf http://127.0.0.1:19180/eggs-test/eggs/default/wal1/manifest.json | grep -q '"base_epoch":'; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+done
 curl -sf -H "Authorization: Bearer s3_tok_123" http://127.0.0.1:18794/_eggs/metrics | grep -E '^eggs_s3_backups_total [1-9]' >/dev/null
 curl -sf http://127.0.0.1:19180/eggs-test/eggs/default/wal1/manifest.json | grep -q '"base_epoch":'
 
-# Hibernate on node 1 -> pushes snapshot and resets manifest wal_seq to 0
+# Hibernate on node 1 -> pushes snapshot, resets manifest wal_seq to 0, and releases lease
 curl -sf -X POST -H "Authorization: Bearer s3_tok_123" http://127.0.0.1:18794/_eggs/hibernate/wal1 >/dev/null
-sleep 0.4
+i=0
+while [ "$i" -lt 50 ]; do
+    if curl -sf http://127.0.0.1:19180/eggs-test/eggs/default/wal1/manifest.json | grep -q '"wal_seq":0' && \
+       curl -sf http://127.0.0.1:19180/eggs-test/eggs/default/wal1/lease.json | grep -q '"state":"hibernated"'; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+done
 curl -sf http://127.0.0.1:19180/eggs-test/eggs/default/wal1/manifest.json | grep -q '"wal_seq":0'
+curl -sf http://127.0.0.1:19180/eggs-test/eggs/default/wal1/lease.json | grep -q '"state":"hibernated"'
 
 # Re-hatch on node 1 (epoch 2) and ship new WAL deltas without wal/1.wal 412 collision
 curl -sf -X POST http://127.0.0.1:18794/eggs/wal1/inc | grep -q '"count":4'
@@ -142,7 +175,16 @@ sleep 0.4
 curl -sf -X POST http://127.0.0.1:18794/eggs/wal1/inc | grep -q '"count":5'
 sleep 0.4
 curl -sf -X POST -H "Authorization: Bearer s3_tok_123" http://127.0.0.1:18794/_eggs/hibernate/wal1 >/dev/null
-sleep 0.4
+i=0
+while [ "$i" -lt 50 ]; do
+    if curl -sf http://127.0.0.1:19180/eggs-test/eggs/default/wal1/manifest.json | grep -q '"wal_seq":0' && \
+       curl -sf http://127.0.0.1:19180/eggs-test/eggs/default/wal1/lease.json | grep -q '"state":"hibernated"'; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+done
+curl -sf http://127.0.0.1:19180/eggs-test/eggs/default/wal1/lease.json | grep -q '"state":"hibernated"'
 
 # Node 2 with completely separate data-dir takes over cold from S3
 "$EGGS" \
@@ -161,11 +203,12 @@ sleep 0.4
 NODE2_PID=$!
 
 i=0
-while [ "$i" -lt 40 ]; do
+while [ "$i" -lt 100 ]; do
     if curl -sf http://127.0.0.1:18795/_eggs/health >/dev/null 2>&1; then break; fi
     i=$((i + 1))
     sleep 0.1
 done
+curl -sf http://127.0.0.1:18795/_eggs/health >/dev/null 2>&1 || { echo "node 2 failed to start" >&2; exit 1; }
 
 curl -sf http://127.0.0.1:18795/eggs/wal1/ | grep -q '"count":5'
 
