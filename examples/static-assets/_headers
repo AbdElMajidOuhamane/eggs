@@ -1,0 +1,6 @@
+/*
+  X-Powered-By: eggs-static
+  X-Frame-Options: DENY
+
+/hello.txt
+  Cache-Control: public, max-age=300

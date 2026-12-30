@@ -1,4 +1,4 @@
-.PHONY: build install uninstall fmt test ci fuzz fuzz-one fuzz-canary cov doctor
+.PHONY: build build-standalone build-standalone-local install install-standalone uninstall fmt test ci fuzz fuzz-one fuzz-canary cov bench doctor
 
 ZIGFLAGS ?=
 FUZZ ?= http
@@ -18,10 +18,22 @@ endif
 build:
 	zig build -Doptimize=ReleaseFast $(ZIGFLAGS)
 
+build-standalone:
+	@ff_bin="$$(sh scripts/fetch-ff.sh)"; \
+	zig build -Doptimize=ReleaseFast -Dembed-ff="$$ff_bin" $(ZIGFLAGS)
+
+build-standalone-local:
+	zig build -Doptimize=ReleaseFast -Dembed-ff=auto $(ZIGFLAGS)
+
 install: build
 	mkdir -p $(HOME)/.local/bin
 	cp zig-out/bin/eggs $(HOME)/.local/bin/eggs
 	@echo "Installed to ~/.local/bin/eggs"
+
+install-standalone: build-standalone
+	mkdir -p $(HOME)/.local/bin
+	cp zig-out/bin/eggs $(HOME)/.local/bin/eggs
+	@echo "Installed standalone eggs to ~/.local/bin/eggs"
 
 uninstall:
 	rm -f $(HOME)/.local/bin/eggs
@@ -52,6 +64,9 @@ fuzz-one:
 fuzz-canary:
 	! zig build fuzz -Doptimize=ReleaseSafe $(ZIGFLAGS) -- canary 1
 
+bench:
+	zig build bench -Doptimize=ReleaseFast $(ZIGFLAGS)
+
 # DWARF machine-code line coverage via kcov.
 KCOV ?= kcov
 
@@ -62,7 +77,7 @@ cov:
 	zig build fuzz:build -Doptimize=ReleaseSafe $(ZIGFLAGS)
 	$(KCOV) --include-path=./src kcov-output ./zig-out/bin/fuzz smoke
 	@for s in 123 124 125 126 127; do \
-		for t in http config pool alarm egg_table s3; do \
+		for t in http ws_sse migration config pool alarm egg_table zygote worker_pool s3 wal; do \
 			$(KCOV) --include-path=./src kcov-output ./zig-out/bin/fuzz $$t $$s --events-max=50000 || exit 1; \
 		done; \
 	done

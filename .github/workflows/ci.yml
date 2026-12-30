@@ -1,0 +1,352 @@
+# CI — build + test on every push and every pull request.
+#
+# Mirrors the Fairyfly CI layout (tidy, build-test matrix, fuzz-smoke,
+# valgrind, coverage) adapted for eggs. All real build/test logic lives in
+# build.zig, the Makefile, and test/, so `make ci` runs the same core steps
+# locally. Linux jobs build musl static binaries, matching the release assets
+# and the Docker benchmark image.
+name: CI
+
+permissions: {}
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# One CI run per ref; a new push cancels the stale run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: "0.17.1"
+  # eggs requires ff >= 0.6.0. CI first tries the official GitHub install.sh;
+  # while the latest published ff release is 0.5.0 it falls back to building
+  # 0.6.0 from a pinned GitHub commit and shares the binary with test jobs.
+  FF_REPO: "AbdElMajidOuhamane/ff"
+  FF_COMMIT: "26655d71a050a2b3fc47c9429a82aae2841a1f52"
+
+jobs:
+  tidy:
+    name: zig fmt --check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+      - run: zig fmt --check build.zig src/
+
+  ff-runtime:
+    name: ff 0.6.0 runtime (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-latest
+            artifact: ff-linux-x86_64
+            build: "-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dffi=false"
+          - name: macos
+            os: macos-latest
+            artifact: ff-macos
+            build: "-Doptimize=ReleaseFast -Dffi=false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+
+      - name: Try installing ff from the GitHub installer
+        id: release_ff
+        run: |
+          USE_RELEASE=false
+          if curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/ff/main/install.sh | sh; then
+            FF_BIN="$HOME/.local/bin/ff"
+            VERSION="$("$FF_BIN" --version 2>&1 | awk '{print $2}')"
+            echo "GitHub install.sh installed ff $VERSION"
+            if awk -v v="$VERSION" 'BEGIN { split(v, p, "."); if (p[1] > 0 || (p[1] == 0 && p[2] >= 6)) exit 0; exit 1 }'; then
+              USE_RELEASE=true
+            else
+              echo "GitHub release ff $VERSION is older than required 0.6.0; building ff from the pinned commit instead"
+            fi
+          else
+            echo "GitHub install.sh failed; building ff from the pinned commit instead"
+          fi
+          echo "use_release=$USE_RELEASE" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.release_ff.outputs.use_release != 'true'
+        with:
+          repository: ${{ env.FF_REPO }}
+          ref: ${{ env.FF_COMMIT }}
+          path: ff-src
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.release_ff.outputs.use_release != 'true'
+        with:
+          path: |
+            ~/.cache/zig
+            ff-src/vendor
+          key: ${{ runner.os }}-${{ runner.arch }}-ff-${{ env.FF_COMMIT }}-v1
+
+      - name: Fetch Fairyfly C vendors
+        if: steps.release_ff.outputs.use_release != 'true'
+        working-directory: ff-src
+        run: sh scripts/fetch-vendors.sh
+
+      - name: Build Fairyfly from pinned commit
+        if: steps.release_ff.outputs.use_release != 'true'
+        working-directory: ff-src
+        run: zig build ${{ matrix.build }}
+
+      - name: Select and verify Fairyfly binary
+        run: |
+          mkdir -p ff-bin
+          if [ "${{ steps.release_ff.outputs.use_release }}" = "true" ]; then
+            cp "$HOME/.local/bin/ff" ff-bin/ff
+          else
+            cp ff-src/zig-out/bin/ff ff-bin/ff
+          fi
+          chmod +x ff-bin/ff
+          ./ff-bin/ff --version
+          VERSION="$(./ff-bin/ff --version 2>&1 | awk '{print $2}')"
+          if ! awk -v v="$VERSION" 'BEGIN { split(v, p, "."); if (p[1] > 0 || (p[1] == 0 && p[2] >= 6)) exit 0; exit 1 }'; then
+            echo "::error::expected ff >= 0.6.0, got '$VERSION'"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: ff-bin/ff
+          if-no-files-found: error
+
+  build-test:
+    name: ${{ matrix.name }}
+    needs: [ff-runtime]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux default backend is io_uring; epoll stays as fallback.
+          # musl static matches the release assets and Docker image.
+          - name: linux-musl-io_uring
+            os: ubuntu-latest
+            ff_artifact: ff-linux-x86_64
+            build: "-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl"
+            test: "-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl"
+          - name: linux-musl-epoll
+            os: ubuntu-latest
+            ff_artifact: ff-linux-x86_64
+            build: "-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dio_uring=false"
+            test: "-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dio_uring=false"
+          # macOS backend is kqueue (native build).
+          - name: macos
+            os: macos-latest
+            ff_artifact: ff-macos
+            build: "-Doptimize=ReleaseFast"
+            test: "-Doptimize=ReleaseFast"
+          # ReleaseSafe runs the SAME suite with safety checks on: several
+          # parsers fail silently in ReleaseFast but panic here.
+          - name: linux-musl-release-safe
+            os: ubuntu-latest
+            ff_artifact: ff-linux-x86_64
+            build: "-Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl"
+            test: "-Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl"
+          # Debug: debug allocator + full safety checks. Catches allocator
+          # misuse the optimized modes cannot.
+          - name: linux-musl-debug
+            os: ubuntu-latest
+            ff_artifact: ff-linux-x86_64
+            build: "-Doptimize=Debug -Dtarget=x86_64-linux-musl"
+            test: "-Doptimize=Debug -Dtarget=x86_64-linux-musl"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.ff_artifact }}
+          path: ${{ runner.temp }}/ff-bin
+
+      - name: Install ff runtime
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          cp "${{ runner.temp }}/ff-bin/ff" "$HOME/.local/bin/ff"
+          chmod +x "$HOME/.local/bin/ff"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/ff" --version
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.name }}-zig-${{ hashFiles('build.zig.zon') }}
+
+      - name: Build
+        run: zig build ${{ matrix.build }}
+
+      - name: Zig unit tests
+        run: zig build test ${{ matrix.test }}
+
+      - name: Integration tests
+        env:
+          EGGS_TEST_TIMEOUT: "120"
+        run: sh test/run.sh
+
+      - name: Verify all examples
+        if: matrix.name == 'linux-musl-io_uring'
+        run: sh examples/verify.sh
+
+  fuzz-smoke:
+    name: fuzz smoke (${{ matrix.opt }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # ReleaseSafe traps on overflow/OOB; ReleaseFast is what ships and
+        # is where "silent" corruption actually lives. Run both.
+        opt: [ReleaseSafe, ReleaseFast]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-fuzz-${{ matrix.opt }}-zig-${{ hashFiles('build.zig.zon') }}
+
+      - name: Fuzz smoke
+        run: zig build fuzz -Doptimize=${{ matrix.opt }} -Dtarget=x86_64-linux-musl -- smoke
+
+      - name: Canary must fail
+        run: |
+          if zig build fuzz -Doptimize=${{ matrix.opt }} -Dtarget=x86_64-linux-musl -- canary 1; then
+            echo "canary unexpectedly passed — fuzzer failures are not propagating"
+            exit 1
+          fi
+
+  valgrind:
+    name: valgrind memcheck (linux gnu, fuzzers)
+    # Advisory while the fuzzers converge: flip to false once it runs clean.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-valgrind-zig-${{ hashFiles('build.zig.zon') }}
+
+      - name: Install valgrind
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+
+      # Debug, not ReleaseFast: memcheck needs the line tables, and the extra
+      # safety checks make out-of-range indexing visible.
+      - name: Build fuzzers (gnu, Debug)
+        run: zig build fuzz:build -Doptimize=Debug -Dtarget=x86_64-linux-gnu
+
+      - name: memcheck — fuzzer smoke
+        run: |
+          valgrind --error-exitcode=1 --track-origins=yes \
+            --errors-for-leak-kinds=none \
+            ./zig-out/bin/fuzz smoke
+
+  coverage:
+    name: coverage (kcov, informational)
+    # kcov is not packaged for Ubuntu 24.04 (noble); jammy ships kcov 38.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-cov-zig-${{ hashFiles('build.zig.zon') }}
+
+      - name: Install kcov
+        run: sudo apt-get update && sudo apt-get install -y kcov
+
+      - name: Coverage of unit tests
+        run: |
+          rm -rf kcov-output
+          zig build test:build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
+          kcov --include-path=./src kcov-output ./zig-out/bin/eggs-test
+
+      - name: Coverage of fuzzers
+        run: |
+          zig build fuzz:build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
+          kcov --include-path=./src kcov-output ./zig-out/bin/fuzz smoke
+          for s in 123 124 125 126 127; do
+            for t in http ws_sse migration config pool alarm egg_table zygote worker_pool s3 wal; do
+              kcov --include-path=./src kcov-output ./zig-out/bin/fuzz "$t" "$s" --events-max=50000
+            done
+          done
+          kcov --include-path=./src kcov-output ./zig-out/bin/fuzz http 0123456789abcdef0123456789abcdef01234567 --events-max=1000
+          kcov --include-path=./src kcov-output ./zig-out/bin/fuzz || true
+          kcov --include-path=./src kcov-output ./zig-out/bin/fuzz bogus || true
+          kcov --include-path=./src kcov-output ./zig-out/bin/fuzz canary 1 || true
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kcov-report
+          path: kcov-output
+
+  docker:
+    name: docker image (linux io_uring)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build Docker image
+        run: docker build -t eggs:ci .
+
+      - name: Smoke-check image
+        run: docker run --rm --security-opt seccomp=seccomp-iouring.json eggs:ci --version

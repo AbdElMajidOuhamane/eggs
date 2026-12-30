@@ -7,12 +7,14 @@ zig-pkg/
 
 # Runtime state & SQLite files
 .eggs-data/
-eggs-kanban-data/
+eggs-*-data/
 kcov-output/
-examples/
+bench/
 *.db
 *.db-wal
 *.db-shm
+__pycache__/
+*.pyc
 
 # OS & local env
 .DS_Store

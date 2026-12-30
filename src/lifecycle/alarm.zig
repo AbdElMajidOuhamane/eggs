@@ -1,4 +1,4 @@
-//! TigerStyle SoA durable wake-up alarm table and per-egg `alarm.txt` persistence.
+//! SoA durable wake-up alarm table and per-egg `alarm.txt` persistence.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -59,6 +59,19 @@ pub const AlarmTable = struct {
         self.active_count += 1;
     }
 
+    pub fn contains(self: *const AlarmTable, app_i: u8, id: []const u8) bool {
+        if (id.len == 0 or id.len > config.MAX_EGG_ID_LEN) return false;
+        for (0..config.MAX_ALARMS) |i| {
+            if (!self.active[i]) continue;
+            if (self.app_idx[i] == app_i and self.id_lens[i] == id.len and
+                std.mem.eql(u8, self.ids[i][0..id.len], id))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn cancel(self: *AlarmTable, app_i: u8, id: []const u8) bool {
         if (id.len == 0 or id.len > config.MAX_EGG_ID_LEN) return false;
         for (0..config.MAX_ALARMS) |i| {
@@ -98,6 +111,20 @@ pub const AlarmTable = struct {
             }
         }
         return null;
+    }
+
+    pub fn checkInvariants(self: *const AlarmTable) void {
+        assert(self.active_count <= config.MAX_ALARMS);
+        var count: u16 = 0;
+        for (0..config.MAX_ALARMS) |i| {
+            if (self.active[i]) {
+                assert(self.id_lens[i] > 0 and self.id_lens[i] <= config.MAX_EGG_ID_LEN);
+                count += 1;
+            } else {
+                assert(self.id_lens[i] == 0);
+            }
+        }
+        assert(count == self.active_count);
     }
 };
 

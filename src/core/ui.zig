@@ -1,10 +1,12 @@
-//! Zero-allocation CLI UI/UX formatting (TigerStyle).
+//! Zero-allocation CLI UI/UX formatting.
 //! All formatters write into caller-supplied fixed stack buffers so both
 //! interactive TTY output and unit tests are deterministic and allocation-free.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const eggcfg = @import("eggcfg");
 const config = @import("config.zig");
+const runtime_assets = @import("../lifecycle/runtime_assets.zig");
 
 const ansi_reset = "\x1b[0m";
 const ansi_bold = "\x1b[1m";
@@ -115,9 +117,20 @@ pub fn formatBanner(
     }
     w.str(" · s3 ");
     w.str(if (cfg.s3Enabled()) "on" else "off");
+    if (cfg.isolation == .pool) {
+        w.fmt(" · pool {d}", .{cfg.pool_workers});
+    } else if (cfg.zygote_pool_size > 0) {
+        w.fmt(" · zygotes {d}", .{cfg.zygote_pool_size});
+    }
     w.str(")");
     if (color) w.str(ansi_reset);
     w.str("\n");
+
+    if (cfg.isolation == .pool or cfg.zygote_pool_size > 0) {
+        w.styled(color, ansi_dim, "  scope    ");
+        w.styled(color, ansi_yellow, "per-app eggs directory");
+        w.str("\n");
+    }
 
     w.styled(color, ansi_dim, "  auth     ");
     if (cfg.admin_token != null) {
@@ -233,7 +246,9 @@ pub fn printUsage(color: bool) void {
         "{s}eggs{s} {s}- Fairyfly stateful-cell daemon (QuickJS-ng process isolation){s}\n\n" ++
             "{s}Usage:{s}\n" ++
             "  eggs [options]\n" ++
-            "  eggs deploy --target <url> --app <name> --entry <path> [--token <secret>]\n\n" ++
+            "  eggs deploy --target <url> --app <name> --entry <path> [--token <secret>]\n" ++
+            "  eggs upgrade [--check] [--require-sig] [--pubkey <64-hex>]\n" ++
+            "  eggs version\n\n" ++
             "{s}Server & Apps:{s}\n" ++
             "  --host <ip>               Bind address (default: 127.0.0.1)\n" ++
             "  --port <n>                Listen port (default: 8787)\n" ++
@@ -241,23 +256,36 @@ pub fn printUsage(color: bool) void {
             "  --data-dir <path>         State directory for SQLite & leases (default: .eggs-data)\n" ++
             "  --entry <path>            Default app JS/TS module (default: examples/counter.js)\n" ++
             "  --app <name>=<path>       Register additional app bundle (repeatable, up to 15; 16 apps total with default)\n" ++
-            "  --boot-js <path>          Fairyfly bootstrapper (default: runtime/egg_boot.js)\n" ++
-            "  --ff-bin <path>           Path to Fairyfly binary (default: ff)\n\n" ++
+            "  --boot-js <path>          Fairyfly bootstrapper (default: embedded)\n" ++
+            "  --ff-bin <path>           Path to Fairyfly binary (default: auto-detect ff)\n\n" ++
             "{s}Lifecycle & Limits:{s}\n" ++
             "  --idle-ms <ms>            Idle hibernation timeout in ms (default: 30000)\n" ++
+            "  --ws-hibernate-ms <ms>    Hibernate idle WS/SSE eggs after ms (default: 0 = off)\n" ++
+            "  --zygote-pool <n>         Pre-warmed standby ff zygotes per app (default: 0, max: 32)\n" ++
+            "  --max-active-eggs <n>     Max active eggs before LRU eviction (default: 128)\n" ++
+            "  --max-stored-eggs <n>     Max stored egg directories per app (default: 0 = unlimited)\n" ++
+            "  --isolation <mode>        process (default) or pool (multiplexed workers)\n" ++
+            "  --pool-workers <n>        Workers per app in pool mode (default: 4, max: 16)\n" ++
             "  --backup-ms <ms>          Periodic S3 WAL backup interval (default: 0 = hibernate-only)\n" ++
             "  --max-heap <size>         Per-egg QuickJS heap cap (default: 32MB)\n" ++
+            "  --worker-heap <size>      Per-egg worker QuickJS heap cap (default: ff default)\n" ++
             "  --max-stack <size>        Per-egg JS stack cap (default: 1MB)\n" ++
             "  --cpu-budget <ms>         Per-egg sync CPU budget in ms (default: 500)\n" ++
+            "  --wall-timeout <ms>       Per-egg request wall-clock timeout in ms (default: 0 = off)\n" ++
             "  --max-log-bytes <size>    Per-egg console.* byte cap (default: 1MB)\n" ++
             "  --max-connections <n>     Per-egg HTTP connection cap (default: 64)\n\n" ++
             "{s}Security & Isolation:{s}\n" ++
             "  --admin-token <secret>    Require Authorization: Bearer <secret> on /_eggs/*\n" ++
             "  --allow-net <scopes>      Extra outbound --allow-net scopes for eggs\n" ++
+            "  --deny-net <hosts>        Pass --deny-net=<hosts> to egg processes\n" ++
             "  --deny-private-net        Pass --deny-private-net to egg processes\n" ++
             "  --no-sandbox              Disable Linux --simple-sandbox\n\n" ++
             "{s}Cluster, Storage & Logging:{s}\n" ++
             "  --node-id <id>            Node identifier for lease ownership (default: node-1)\n" ++
+            "  --region <name>           Region label for affinity & migration (default: default)\n" ++
+            "  --region-peer <r=h:p>     Peer address for region affinity routing (repeatable, max 16)\n" ++
+            "  --allow-peer <h:p>        Allowlist peer forward destinations (repeatable, max 16)\n" ++
+            "  --alarm-scan-ms <ms>      S3 remote alarm scan interval (default: 5000, 0 = off)\n" ++
             "  --advertise-addr <h:p>    Peer-reachable host:port for cross-node forwarding\n" ++
             "  --s3-endpoint <url>       S3/R2 endpoint URL (http:// or https://)\n" ++
             "  --s3-bucket <name>        S3/R2 bucket for snapshots & conditional leases\n" ++
@@ -266,6 +294,7 @@ pub fn printUsage(color: bool) void {
             "  --s3-secret-key <secret>  S3/R2 secret access key\n" ++
             "  --s3-insecure-tls         Skip TLS cert verification for self-signed S3\n" ++
             "  --log-format <mode>       Output format: auto | pretty | json (default: auto)\n" ++
+            "  -v, -V, --version         Show version and exit\n" ++
             "  -h, --help                Show this help\n",
         .{ h, r, d, r, h, r, h, r, h, r, h, r, h, r },
     );
@@ -329,11 +358,112 @@ pub fn printDeployResult(
     }
 }
 
+pub fn printFfResolveError(
+    err: runtime_assets.ResolveFfError,
+    ff_bin: []const u8,
+    explicit: bool,
+    found_ver: ?runtime_assets.FfVersion,
+    color: bool,
+) void {
+    const red = if (color) ansi_red_bold else "";
+    const dim = if (color) ansi_dim else "";
+    const rst = if (color) ansi_reset else "";
+
+    switch (err) {
+        error.FfNotFound => {
+            if (explicit) {
+                std.debug.print("{s}error:{s} Fairyfly runtime '{s}' not found or not executable\n", .{ red, rst, ff_bin });
+                std.debug.print("{s}hint:{s}  pass a valid executable path with --ff-bin <path>\n", .{ dim, rst });
+                return;
+            }
+            std.debug.print("{s}error:{s} Fairyfly runtime 'ff' not found (checked PATH, next to eggs, and ~/.local/bin/ff)\n", .{ red, rst });
+            std.debug.print("{s}hint:{s}  install ff: curl -fsSL https://raw.githubusercontent.com/AbdElMajidOuhamane/ff/main/install.sh | sh\n", .{ dim, rst });
+            std.debug.print("{s}hint:{s}  or pass an explicit binary with --ff-bin <path>\n", .{ dim, rst });
+        },
+        error.FfNotFairyfly => {
+            std.debug.print("{s}error:{s} '{s}' is not a valid Fairyfly runtime (failed 'ff --version' check)\n", .{ red, rst, ff_bin });
+            std.debug.print("{s}hint:{s}  pass a valid Fairyfly binary with --ff-bin <path>\n", .{ dim, rst });
+        },
+        error.FfVersionTooOld => {
+            const v = found_ver orelse runtime_assets.FfVersion{ .major = 0, .minor = 0, .patch = 0 };
+            const min = runtime_assets.MIN_FF_VERSION;
+            std.debug.print(
+                "{s}error:{s} Fairyfly runtime '{s}' is v{d}.{d}.{d}, but eggs requires >= v{d}.{d}.{d}\n",
+                .{ red, rst, ff_bin, v.major, v.minor, v.patch, min.major, min.minor, min.patch },
+            );
+            std.debug.print("{s}hint:{s}  upgrade ff: ff upgrade\n", .{ dim, rst });
+            std.debug.print("{s}hint:{s}  or pass a newer binary with --ff-bin <path>\n", .{ dim, rst });
+        },
+        error.PathTooLong => printArgError("eggs", error.InvalidValue, "--ff-bin", color),
+    }
+}
+
+pub fn formatVersionWithFlags(buf: []u8, has_embedded_ff: bool) []const u8 {
+    if (has_embedded_ff) {
+        return std.fmt.bufPrint(buf, "eggs {s} ({s}-{s}) +embedded-ff\n", .{
+            eggcfg.version,
+            @tagName(builtin.os.tag),
+            @tagName(builtin.cpu.arch),
+        }) catch "eggs\n";
+    }
+    return std.fmt.bufPrint(buf, "eggs {s} ({s}-{s})\n", .{
+        eggcfg.version,
+        @tagName(builtin.os.tag),
+        @tagName(builtin.cpu.arch),
+    }) catch "eggs\n";
+}
+
+pub fn formatVersion(buf: []u8) []const u8 {
+    return formatVersionWithFlags(buf, eggcfg.has_embedded_ff);
+}
+
+pub fn printVersion(io: std.Io) void {
+    var buf: [128]u8 = undefined;
+    const line = formatVersion(&buf);
+    std.Io.File.stdout().writeStreamingAll(io, line) catch {};
+}
+
+test "ui formatVersion" {
+    var buf: [128]u8 = undefined;
+    const plain = formatVersionWithFlags(&buf, false);
+    try std.testing.expect(std.mem.startsWith(u8, plain, "eggs " ++ eggcfg.version ++ " ("));
+    try std.testing.expect(std.mem.endsWith(u8, plain, ")\n"));
+
+    var emb_buf: [128]u8 = undefined;
+    const emb = formatVersionWithFlags(&emb_buf, true);
+    try std.testing.expect(std.mem.startsWith(u8, emb, "eggs " ++ eggcfg.version ++ " ("));
+    try std.testing.expect(std.mem.endsWith(u8, emb, ") +embedded-ff\n"));
+
+    var cur_buf: [128]u8 = undefined;
+    var exp_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(formatVersionWithFlags(&exp_buf, eggcfg.has_embedded_ff), formatVersion(&cur_buf));
+}
+
 test "ui resolvePretty" {
     try std.testing.expect(!resolvePretty(.auto, false));
     try std.testing.expect(resolvePretty(.auto, true));
     try std.testing.expect(resolvePretty(.pretty, false));
     try std.testing.expect(!resolvePretty(.json, true));
+}
+
+test "ui formatBanner color pool multi-app and egg_crash badge" {
+    var cfg: config.Config = .{
+        .isolation = .pool,
+        .admin_token = "tok",
+        .app_count = 2,
+    };
+    cfg.apps[0] = .{ .name = "default", .entry_path = "a.js" };
+    cfg.apps[1] = .{ .name = "chat", .entry_path = "b.js" };
+
+    var buf: [1024]u8 = undefined;
+    const banner = formatBanner(&buf, cfg, "kqueue", true);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "(+1 more)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "per-app eggs directory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "admin token enabled") != null);
+
+    var ev_buf: [512]u8 = undefined;
+    const ev = formatEventPretty(&ev_buf, 1000, "egg_crash", "default", "a1", "\"pid\":123", true);
+    try std.testing.expect(std.mem.indexOf(u8, ev, "CRASH") != null);
 }
 
 test "ui formatBanner and formatShutdown" {

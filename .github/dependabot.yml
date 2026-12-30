@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # SHA-pinned workflow actions — grouped into one PR per week
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions:
+        patterns:
+          - "*"

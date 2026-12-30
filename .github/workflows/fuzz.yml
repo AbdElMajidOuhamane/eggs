@@ -1,0 +1,57 @@
+# Nightly fuzzing — long deterministic runs, one job per target.
+# Each job fuzzes with the commit SHA as seed 
+# commit gets a different but reproducible stream). A failure prints the
+# seed; rerun locally with the same seed to reproduce.
+name: Fuzz nightly
+
+permissions: {}
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      events_max:
+        description: "Events per target"
+        default: "5000000"
+        required: false
+      seed:
+        description: "Seed override (default: commit SHA)"
+        default: ""
+        required: false
+
+jobs:
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [http, ws_sse, migration, config, pool, alarm, egg_table, zygote, worker_pool, s3, wal]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-fuzz-zig-${{ hashFiles('build.zig.zon') }}
+
+      - name: Fuzz ${{ matrix.target }}
+        env:
+          SEED: ${{ inputs.seed }}
+          EVENTS: ${{ inputs.events_max }}
+          TARGET: ${{ matrix.target }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$SEED" ]; then SEED="$COMMIT_SHA"; fi
+          if [ -z "$EVENTS" ]; then EVENTS=5000000; fi
+          zig build fuzz -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -- \
+            "$TARGET" "$SEED" --events-max="$EVENTS"

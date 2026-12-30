@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 
-// ── Deterministic fuzzing helpers (TigerStyle) ──
+// ── Deterministic fuzzing helpers ──
 // Fuzzers are seed-driven: the same seed always replays the same input
 // stream, so a failure is reproducible from the printed seed alone.
 // PRNG streams + swarm testing + oracles/assertions.
